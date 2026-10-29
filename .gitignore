@@ -1,5 +1,27 @@
+# 构建目录
 build_*
+build-*
+build/
+
+# 中间产物
 *.i
 *.s
 *.o
-build-*
+*.out
+
+# core
+core
+vgcore.*
+
+# 历史遗留二进制（源码仓只留 .c/.h/Makefile）
+/bug-lab/asan_heap
+/bug-lab/heap_overflow
+/bug-lab/infinite_loop
+/bug-lab/null_deref
+/bug-lab/use_after_free_asan
+/bug-lab/zombie_process
+/echo/process-server/basic-echo/client
+/echo/process-server/basic-echo/server
+/pthread-basics/ret
+/_archive/socket_threadpool/tcp_pool_server
+/_archive/threadpool/threadpool

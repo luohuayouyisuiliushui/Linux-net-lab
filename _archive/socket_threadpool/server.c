@@ -20,6 +20,39 @@ static volatile sig_atomic_t g_stop = 0;
 static int g_listen_fd = -1;
 static threadpool_t* g_pool = NULL;
 
+/* 活跃连接表：主线程退出时靠它把阻塞中的 recv 打断 */
+#define MAX_TRACKED (QUEUE_SIZE + MAX_THREADS)   /* 排队中的 + 正在跑的 */
+static int g_clients[MAX_TRACKED];               /* -1 = 空位 */
+static pthread_mutex_t g_clients_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int track_client(int fd) {
+    int ok = -1;
+    pthread_mutex_lock(&g_clients_lock);
+    for(int i = 0; i < MAX_TRACKED; i++) {
+        if(g_clients[i] < 0) { g_clients[i] = fd; ok = 0; break; }
+    }
+    pthread_mutex_unlock(&g_clients_lock);
+    return ok;
+}
+
+static void untrack_client(int fd) {
+    pthread_mutex_lock(&g_clients_lock);
+    for(int i = 0; i < MAX_TRACKED; i++) {
+        if(g_clients[i] == fd) { g_clients[i] = -1; break; }
+    }
+    pthread_mutex_unlock(&g_clients_lock);
+}
+
+/* 持锁期间 shutdown：保证 fd 不会在这期间被 worker close 之后复用掉 */
+static void shutdown_all_clients(void) {
+    pthread_mutex_lock(&g_clients_lock);
+    for(int i = 0; i < MAX_TRACKED; i++) {
+        if(g_clients[i] >= 0)
+            shutdown(g_clients[i], SHUT_RDWR);
+    }
+    pthread_mutex_unlock(&g_clients_lock);
+}
+
 static void on_sigint(int signo) {
     (void)signo;
     g_stop = 1;              /* 信号处理函数里只做置标志这一件事 */
@@ -50,11 +83,29 @@ void handle_client(void* arg) {
             break;
         }
     }
-    close(client_fd);        /* 连接生命周期只归当前 worker */
+    untrack_client(client_fd);   /* 先摘掉，再 close，避免 fd 号被复用后误 shutdown */
+    close(client_fd);            /* 连接生命周期只归当前 worker */
 }
 
 int main(void) {
+    for(int i = 0; i < MAX_TRACKED; i++)
+        g_clients[i] = -1;
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sigint;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;         /* 不带 SA_RESTART：accept 才能被 SIGINT 打断并返回 EINTR */
+    sigaction(SIGINT, &sa, NULL);
+
+    /* 先屏蔽 SIGINT 再建线程池，worker 继承"收不到"，
+       这样 SIGINT 只会送到 main，accept 走 EINTR 这条路才稳定 */
+    sigset_t block, old;
+    sigemptyset(&block);
+    sigaddset(&block, SIGINT);
+    pthread_sigmask(SIG_BLOCK, &block, &old);
     g_pool = threadpool_create(MAX_THREADS, QUEUE_SIZE);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
     if(!g_pool) {
         fprintf(stderr, "线程池创建失败\n");
         return 1;
@@ -81,13 +132,6 @@ int main(void) {
     }
     printf("监听 %d，%d 个 worker，队列 %d\n", PORT, MAX_THREADS, QUEUE_SIZE);
 
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = on_sigint;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;         /* 不带 SA_RESTART：accept 才能被 SIGINT 打断并返回 EINTR */
-    sigaction(SIGINT, &sa, NULL);
-
     while(!g_stop) {
         struct sockaddr_in cli;
         socklen_t cli_len = sizeof(cli);
@@ -104,14 +148,22 @@ int main(void) {
         int* arg = malloc(sizeof(int));
         if(!arg) { close(fd); continue; }
         *arg = fd;
+        if(track_client(fd) != 0) {
+            fprintf(stderr, "连接表已满，拒绝 fd=%d\n", fd);
+            free(arg);
+            close(fd);
+            continue;
+        }
         if(threadpool_add(g_pool, handle_client, arg) != 0) {
-            printf("队列满，拒绝 fd=%d\n", fd);
+            printf("池已关闭或队列满，拒绝 fd=%d\n", fd);
+            untrack_client(fd);
             free(arg);       /* 入队失败 = 池没收，所有权还在调用方 */
             close(fd);
         }
     }
     close(g_listen_fd);
-    threadpool_destroy(g_pool);   /* 置 shutdown → broadcast → join；队列里没跑完的连接会被处理完 */
+    shutdown_all_clients();       /* 打断阻塞在 recv 上的 worker，否则 join 会一直等 */
+    threadpool_destroy(g_pool);   /* 现在每个 worker 都能回到循环顶部看到 shutdown */
     printf("已退出\n");
     return 0;
 }

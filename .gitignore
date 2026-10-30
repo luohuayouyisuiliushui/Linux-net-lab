@@ -20,8 +20,10 @@ vgcore.*
 /bug-lab/null_deref
 /bug-lab/use_after_free_asan
 /bug-lab/zombie_process
-/echo/process-server/basic-echo/client
-/echo/process-server/basic-echo/server
 /pthread-basics/ret
-/_archive/socket_threadpool/tcp_pool_server
-/_archive/threadpool/threadpool
+
+# 项目二进制
+/projects/echo/process-server/basic-echo/client
+/projects/echo/process-server/basic-echo/server
+/projects/socket_threadpool/tcp_pool_server
+/projects/socket_threadpool/client_stress

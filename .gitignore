@@ -27,3 +27,15 @@ vgcore.*
 /projects/echo/process-server/basic-echo/server
 /projects/socket_threadpool/tcp_pool_server
 /projects/socket_threadpool/client_stress
+
+# P3 实验二进制
+/projects/p3-sync-hardening/exp1_race
+/projects/p3-sync-hardening/exp1_fix
+/projects/p3-sync-hardening/exp1_tsan
+/projects/p3-sync-hardening/exp2_deadlock
+/projects/p3-sync-hardening/exp3
+/projects/p3-sync-hardening/exp3_if
+/projects/p3-sync-hardening/exp3_one
+/projects/p3-sync-hardening/exp4
+/projects/p3-sync-hardening/exp4_tsan
+/projects/p3-sync-hardening/exp5

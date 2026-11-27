@@ -1,6 +1,7 @@
 #pragma once
 #include <unistd.h>
 #include <utility>
+using namespace std;
 class UniqueFd {
 private:
     int fd_;
@@ -25,4 +26,9 @@ public:
         return *this;
     }
     int get() const { return fd_; }
+    void reset(int fd = -1) noexcept {
+        if(this->fd_ == fd) return;
+        if(fd_ >= 0) close(fd_);
+        this->fd_ = fd;
+    }
 };

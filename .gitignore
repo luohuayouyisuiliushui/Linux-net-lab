@@ -46,6 +46,9 @@ vgcore.*
 /tracert_epoll_mini
 /tmp/test_fd
 
+# tmp/ C++17 reactor 重构编译产物 [11-27]
+/tmp/server
+
 # 根目录临时网络实验脚本与输出（支路调试产物，不入库）[11-21]
 /_*.sh
 /_*.txt

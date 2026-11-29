@@ -9,8 +9,8 @@ class Connection : public enable_shared_from_this<Connection> {
 public:
     using CloseCallback = function<void(int)>;
     using MessageCallback = function<void(int, const FrameCodec::ParsedMessage&)>;
-    explicit Connection(UniqueFd&& fd, MessageCallback msg_cb, CloseCallback close_cb, function<void(Channel*)> channel_update_cb);
-    ~Connection() = default;
+    explicit Connection(EventLoop* loop, UniqueFd&& fd, MessageCallback msg_cb, CloseCallback close_cb);
+    ~Connection();
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
     void send_message(const string& payload);
@@ -29,4 +29,5 @@ private:
     string recv_buf_;
     MessageCallback msg_cb_;
     CloseCallback close_cb_;
+    bool closed_ = false;
 };

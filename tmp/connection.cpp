@@ -26,11 +26,12 @@ void Connection::connect_established() {
     channel_->enable_reading();
 }
 
-void Connection::send_message(const string& payload) {
+void Connection::echo_message(const FrameCodec::ParsedMessage& msg) {
     if(closed_) return;
     auto guard = shared_from_this();
-    string packet = codec_.pack(payload);
-    if(packet.empty()) return;
+    // hdr 已解析为主机序的字段，逐字段序列化回网络序，seq/type 原样带出
+    string packet = FrameCodec::serialize_header(msg.hdr);
+    packet.append(msg.payload);
     bool was_empty = send_buf_.empty();
     send_buf_.append(packet);
     if(was_empty) {
@@ -41,10 +42,13 @@ void Connection::send_message(const string& payload) {
 
 void Connection::flush_send_buf() {
     while(!send_buf_.empty()) {
-        ssize_t n = send(fd_.get(), send_buf_.data(), send_buf_.size(), MSG_NOSIGNAL);
+        ssize_t n = send(fd_.get(), send_buf_.peek(), send_buf_.readable_bytes(), MSG_NOSIGNAL);
         if(n > 0) {
-            send_buf_.erase(0, n);
-        } else if(n < 0) {
+            send_buf_.retrieve(static_cast<size_t>(n));   // O(1) 前移读游标，不搬移内存
+        } else if(n == 0) {
+            // send 返回 0 对流式 socket 极少见，但若不处理会在这里死循环卡死整个 loop
+            break;
+        } else {
             if(errno == EINTR) continue;
             if(errno == EAGAIN || errno == EWOULDBLOCK) break;
             if(errno == EPIPE || errno == ECONNRESET) {
@@ -61,12 +65,17 @@ void Connection::flush_send_buf() {
     } else {
         if(channel_->is_writing())
             channel_->disable_writing();
+        // 对端已半关闭且积压数据已发完：现在才是真正收尾的时机
+        if(close_after_flush_) {
+            handle_close();
+            return;
+        }
     }
 }
 
 void Connection::handle_read() {
     auto guard = shared_from_this();
-    char buf[4096];
+    char buf[DSH_READ_BUF_SIZE];
     while(!closed_) {
         ssize_t n = recv(fd_.get(), buf, sizeof(buf), 0);
         if(n < 0) {
@@ -80,14 +89,25 @@ void Connection::handle_read() {
             handle_close();
             break;
         } else if(n == 0) {
+            // 对端已发 FIN（半关闭）：先禁读，避免 ET 模式下反复触发 EPOLLIN；
+            // 然后把积压的回显发完再收尾，直接 close 会把最后一批数据丢掉
+            channel_->disable_reading();
+            flush_send_buf();
+            if(closed_) break;              // flush 过程中因 EPIPE 等已收尾
+            if(!send_buf_.empty()) {
+                close_after_flush_ = true;  // 交给 EPOLLOUT 排空后再关闭
+                return;
+            }
             handle_close();
             break;
         } else {
             recv_buf_.append(buf, static_cast<size_t>(n));
             while(!closed_) {
-                auto msg = codec_.extract_frame(recv_buf_);
+                // Codec 只解析不消费；Connection 负责挪动缓冲区游标
+                auto msg = codec_.parse_frame(recv_buf_.peek(), recv_buf_.readable_bytes());
                 if(!msg) break;
                 if(msg_cb_) msg_cb_(fd_.get(), msg.value());
+                recv_buf_.retrieve(FrameCodec::HEADER_SIZE + msg.value().payload.size());
             }
             if(codec_.failed()) {
                 cerr << "[Connection] 非法帧头，断开连接 FD=" << fd_.get() << endl;

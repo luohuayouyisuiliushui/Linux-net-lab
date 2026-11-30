@@ -1,0 +1,557 @@
+# PITFALLS — 踩坑日志
+
+记录本项目在开发、调试、验证过程中**真实踩过**的坑。每条都要求可复现、可验证，不接受"感觉有问题"。
+
+**书写约定**
+
+| 字段 | 含义 |
+|---|---|
+| 现象 | 当时看到的客观输出（报错、数值、行为） |
+| 发现方式 | 怎么定位到的（ASan、对照实验、读代码…） |
+| 根因 | 代码层面为什么错，尽量给 `文件:行` |
+| 修法 | 改了什么 |
+| 证据 | 修复前后的可复算对比，没复现过的标 **未复现** |
+
+状态：`已修` / `存疑` / `未修（已规避）`
+
+> 行号以 `2026-12-01` 的代码为准，后续改动可能漂移，请以函数名/宏名为主索引。
+
+---
+
+## 索引
+
+| # | 主题 | 一句话 | 状态 |
+|---|---|---|---|
+| 1 | 生命周期 | 删掉 `tie_.lock()` 后 `Channel::handle_events` 访问已释放的 `this` | 已修 |
+| 2 | 生命周期 | `read_cb_` 分支没有 `return`，"关闭后直接返回"的假设是错的 | 已修 |
+| 3 | 事件分发 | `read_cb` 里已关闭连接，残留 `EPOLLOUT` 仍触发写回调 | 已修 |
+| 4 | 协议 | echo 重封包导致 `seq_id`/`type` 与请求不一致 | 已修 |
+| 5 | 协议 | 服务端不校验 `type`，任意类型都被当合法帧回显 | 已修 |
+| 6 | 半关闭 | `recv()==0` 直接 close，丢掉 `send_buf_` 里未发出的回显 | 已修 |
+| 7 | 半关闭 | ET 模式下读到 EOF 不禁读会反复触发 `EPOLLIN` | 已修 |
+| 8 | 阻塞 | `send()` 返回 0 时 `flush_send_buf` 死循环 | 已修 |
+| 9 | 多线程 | `run()` 非信号返回时 `sigwait` 线程永久阻塞 | 已修 |
+| 10 | 多线程 | `epoll_wait` 阻塞中无法被其它线程叫停，必须 eventfd 唤醒 | 已修 |
+| 11 | accept | ET 模式下 `EMFILE` 后连接饥饿 | 已修 |
+| 12 | 构建 | `server.cpp` 与 `main.cpp` 各有一个 `main` | 已修 |
+| 13 | 构建 | 编译命令不含 `main.cpp` 时链接通过，加进就冲突 | 已修 |
+| 14 | 构建 | `std::sort` 未 `#include <algorithm>` | 已修 |
+| 15 | 工程 | CRLF/LF 混用让按文本匹配的补丁脚本静默失败 | 已规避 |
+| 16 | 工程 | `-fanalyzer` 报的 leak 是 `operator[]` 误报 | 已核实 |
+| 17 | 性能 | 每包 `cout` 拖慢单线程事件循环 | 已修 |
+| 18 | 配置 | 魔法数字散落各处，扩容要改源码 | 已修 |
+| 19 | 测试 | Python 客户端只解包不校验，掩盖了 seq bug | 已修 |
+| 20 | 测试 | 对照实验没造出目标条件，两边都"通过" | 已规避 |
+| 21 | 环境 | WSL 中普通 `&` 后台进程随命令结束退出 | 已规避 |
+| 22 | 环境 | 大 JSON 走 pwsh 管道会把宿主 shell 打挂 | 已规避 |
+| 23 | 依赖 | 第三方给的 `Buffer::make_space` 本身有 bug | 已修 |
+
+---
+
+## 1. 删掉 `tie_.lock()` 后 `Channel::handle_events` 访问已释放的 `this`
+
+**现象**：ASan 报 `heap-use-after-free`，崩溃点在 `Channel::handle_events()` 读 `revents_`。
+
+```
+==2084==ERROR: AddressSanitizer: heap-use-after-free
+READ of size 4 at 0x... thread T0
+    #0 Channel::handle_events() channel.cpp:41
+    #1 EventLoop::loop() eventloop.cpp:24
+freed by thread T0 here:
+    #1 std::default_delete<Channel>::operator()
+    #3 Connection::~Connection() connection.cpp:23
+    #13 Connection::handle_read() connection.cpp:114
+```
+
+**发现方式**：为验证"UAF 风险是不是真的"，把 `tie_.lock()` 单独删掉做对照编译（其它保护全保留），用"合法帧塞满 `send_buf_` + 紧跟一个非法帧"触发读回调内置 `handle_close()`。
+
+**根因**：`handle_read()` 第一行 `auto guard = shared_from_this()` 只在**自己这一帧**持有 `Connection`。它 `return` 后引用计数归零 → `Connection` 析构 → `unique_ptr<Channel>` 析构 → `Channel::handle_events()` 里的 `this` 悬空，但函数体还在继续跑。
+
+**修法**：`Channel` 持有 `weak_ptr<void> tie_`（`channel.hpp`），`handle_events()` 开头 `auto guard = tie_.lock();`（`channel.cpp:32`），把 owner 钉住整个函数周期。
+
+**证据**：删 guard → ASan 必崩；加回 guard → 全量压测 0 报告。
+
+---
+
+## 2. `read_cb_` 分支没有 `return`，"关闭后直接返回"的假设是错的
+
+**现象**：人工审查时认为"`EPOLLERR` 分支都 `close_cb_(); return;` 了，关闭后不会继续访问内存"。
+
+**发现方式**：逐行核对 `handle_events` 的四个分支，发现只有 `error_cb_`/`close_cb_` 路径 `return`，`read_cb_()` 之后**直接落到** `EPOLLOUT` 判断。
+
+**根因**：
+
+```cpp
+if(revents_ & (EPOLLIN | ...)) {
+    if(read_cb_) {
+        read_cb_();        // ← 没有 return，回调里可能已经 handle_close()
+    } else if(...) { ... return; }
+}
+if(revents_ & EPOLLOUT) { ... }   // ← 继续执行，此时 this 可能已死
+```
+
+`Connection::handle_read()` 里的 `return` 只回到 `handle_events()`，不是跳过它。
+
+**修法**：见 #1（`tie_` 保证对象活着）+ #3（`events_` 守卫阻止逻辑上已关闭的连接再写）。
+
+**证据**：`tie_` 对照实验崩溃栈落在 `handle_events` 的 `EPOLLOUT` 判断行。
+
+---
+
+## 3. `read_cb` 里已关闭连接，残留 `EPOLLOUT` 仍触发写回调
+
+**现象**：同一批 `EPOLLIN|EPOLLOUT` 到达时，读回调可能因非法帧/EOF 关闭连接，随后仍执行 `write_cb_()` 向已关闭 fd 发数据。
+
+**发现方式**：读 `channel.cpp` 分支顺序，构造"非法帧 + 同时可写"场景。
+
+**根因**：判断只看 `revents_ & EPOLLOUT`。`revents_` 是**本轮内核交付的位图**，不会因为 `disable_all()` 清零 `events_` 而改变。
+
+**修法**：`channel.cpp:49` 加"订阅表"校验：
+
+```cpp
+if((events_ & EPOLLOUT) && write_cb_) write_cb_();
+```
+
+**证据**：修复后全量压测与 edge 用例 0 异常。
+
+---
+
+## 4. echo 重封包导致 `seq_id`/`type` 与请求不一致
+
+**现象**：
+
+```
+SEQ test: sent seq=4242, got seq=1, type=1, body=b'hello-seq'
+TYPE test: sent type=99, got type=1, seq=1, body=b'type-test'
+```
+
+**发现方式**：手写探针按字段比对（不是只看"收没收到"）。
+
+**根因**：`FrameCodec::pack()` 用 codec 自己的 `seq_`（每连接从 1 递增）重新封包、`type` 固定 `TYPE_ECHO`，完全没使用请求头。而 C 版参考实现 `projects/epoll-framing/server.c` 是 `memcpy` 整帧原样回显。
+
+**修法**：新增 `Connection::echo_message(const ParsedMessage&)`，用解析出的头字段经 `FrameCodec::serialize_header()` 重新序列化（保持原 `seq/type/length`），再拼 payload。同时删掉已无调用方的 `send_message()` 与 `pack()`，避免以后有人误用重新引入同一 bug。
+
+**证据**：
+
+```
+SEQ:  sent=4242 got=4242
+TYPE: sent=99  got=99
+```
+Python 压测 1000/1000、pipeline 2000/2000 全绿（带逐帧校验）。
+
+---
+
+## 5. 服务端不校验 `type`，任意类型都被当合法帧回显
+
+**现象**：客户端发 `type=99`，服务端照样回显 `type=99`。
+
+**发现方式**：写 bad-type 用例时读 `parse_header` 的校验条件。
+
+**根因**：`framecodec.hpp` 只校验 `protocol` 与 `length`，`type` 完全没管。协议只有一个合法类型 `TYPE_ECHO`，不校验等于接受语义不明的帧。
+
+**修法**：`framecodec.hpp:62`
+
+```cpp
+if(hdr.protocol != PROTO_VERSION || hdr.type != TYPE_ECHO ||
+   hdr.length == 0 || hdr.length >= MAX_BODY_LEN) {
+    bad_frame_ = true;
+    return nullopt;
+}
+```
+
+**证据**：新增 `case_bad_type`（Python）与 `非法 type 断开`（C++）两处用例均 PASS —— 服务端读到非法 type 即断开。
+
+---
+
+## 6. `recv()==0` 直接 close，丢掉 `send_buf_` 里未发出的回显
+
+**现象**：客户端只发不读、让服务端回显积压，再发 FIN：大批回显直接消失。
+
+**发现方式**：对照实验。先按"发完就 shutdown"测，两边都全收（**没能造出积压，实验无效**，见 #20）；改成"先不读 1 秒制造积压、再 shutdown"，差异立刻出现。
+
+**根因**：`handle_read()` 的 `n == 0` 分支直接 `handle_close()`，而 `send_buf_` 里可能还有没被 `send` 出去的数据；`Connection` 一旦析构，缓冲连同 fd 一起消失，对端只看到 EOF。
+
+**修法**：`connection.cpp:91` 起
+
+```cpp
+} else if(n == 0) {
+    channel_->disable_reading();     // 先禁读，见 #7
+    flush_send_buf();
+    if(closed_) break;               // flush 中因 EPIPE 已收尾
+    if(!send_buf_.empty()) {
+        close_after_flush_ = true;   // 交给 EPOLLOUT 排空后再关
+        return;
+    }
+    handle_close();
+    break;
+}
+```
+
+并在 `flush_send_buf()` 排空分支里检查 `close_after_flush_` 再收尾（`connection.cpp:69`）。
+
+**证据**（3000 帧 × 1000B，客户端只发不读 1s 后 FIN）：
+
+```
+旧逻辑 close-immediately: 2661/3000 帧  完整=False
+新逻辑 close_after_flush: 3000/3000 帧  完整=True
+```
+
+---
+
+## 7. ET 模式下读到 EOF 不禁读会反复触发 `EPOLLIN`
+
+**现象**：半关闭后若只标记"待关闭"而不摘掉读事件，ET 边沿语义下 fd 已经永远就绪，`epoll_wait` 会不停地把它吐出来 → 空转占满 CPU。
+
+**发现方式**：设计 #6 的延迟关闭时意识到：关闭被推迟到 `EPOLLOUT`，这段窗口里读事件仍然注册着。
+
+**根因**：`Channel` 原本只有 `disable_writing()`/`disable_all()`，没有单独的 `disable_reading()`。
+
+**修法**：`channel.hpp`/`channel.cpp` 新增 `disable_reading()`，在 `n == 0` 分支第一时间调用。
+
+**证据**：半关闭积压场景 3000/3000 帧收全，进程 CPU 无异常；随后正常退出。
+
+---
+
+## 8. `send()` 返回 0 时 `flush_send_buf` 死循环
+
+**现象**：理论上 `send` 对流式 socket 返回 0 极罕见，但一旦发生，`while(!send_buf_.empty())` 里 `n > 0` 不成立、`n < 0` 也不成立，循环既不消费也不退出 → 卡死整个事件循环（单线程下 = 全站不可用）。
+
+**发现方式**：审查 `flush_send_buf` 的 `if/else if` 分支覆盖。
+
+**根因**：只处理了 `n > 0` 与 `n < 0`，漏了 `n == 0`。
+
+**修法**：`connection.cpp` 加显式分支
+
+```cpp
+} else if(n == 0) {
+    break;
+} else { ... }
+```
+
+**证据**：**未复现**（真实环境难以让 `send` 返回 0），属防御性修复。编译零警告，全量回归通过。
+
+---
+
+## 9. `run()` 非信号返回时 `sigwait` 线程永久阻塞
+
+**现象**：若 `server.run()` 因 `epoll_wait` 失败等原因返回（不是因为收到信号），`signal_thread.join()` 永等不到 `sigwait` 返回 → 进程卡在退出路径。
+
+**发现方式**：读 `main.cpp` 的停机顺序，追问"如果没有信号，`sigwait` 怎么出来"。
+
+**根因**：`sigwait` 只会被信号唤出，而停机信号只在收到 SIGINT/SIGTERM 时才发。
+
+**修法**：`main.cpp`
+
+```cpp
+server.run();
+if(signal_thread.joinable()) {
+    pthread_kill(signal_thread.native_handle(), SIGTERM);  // 定向唤出
+    signal_thread.join();
+}
+```
+
+**证据**：SIGTERM 路径 `[Main] 收到信号 15，优雅停机... / [Main] 已退出。`；`--help` 路径正常返回不卡死。
+
+---
+
+## 10. `epoll_wait` 阻塞中无法被其它线程叫停，必须 eventfd 唤醒
+
+**现象**：多线程改造时，主线程调 `stop()` 置了停止标志，但 `epoll_wait(..., -1)` 仍永久阻塞，线程不退出。
+
+**发现方式**：实现 `quit()` 时发现只置 `atomic` 标志无法打断阻塞的系统调用。
+
+**根因**：`epoll_wait` 的阻塞点在内核，用户态标志对它不可见。
+
+**修法**：每个 `EventLoop` 建 `eventfd(0, EFD_NONBLOCK|EFD_CLOEXEC)` 并注册进自己的 epoll；`quit()`/`run_in_loop()` 都 `write(eventfd, 1)` 唤醒。唤醒后先 `read` 清计数，再处理任务队列。
+
+**证据**：多线程版接受 SIGTERM 后 6 个线程（1 主 + 4 worker + 1 信号）全部退出；`ASan` 无泄漏。
+
+---
+
+## 11. ET 模式下 `EMFILE` 后连接饥饿
+
+**现象**：fd 耗尽时 `accept` 返回 `EMFILE`。由于 listen fd 是 `EPOLLET`，未 accept 的连接不会再触发 `EPOLLIN` —— 这些客户端永久挂起，且新连接也进不来。
+
+**发现方式**：审查 `handle_new_connection` 的错误分支，`perror` 后直接 `return`。
+
+**根因**：没有为"fd 耗尽"预留恢复手段。
+
+**修法**：启动时预留一个 `idle_fd_ = open("/dev/null")`；遇 `EMFILE/ENFILE` 先 `close(idle_fd_)` 腾出描述符 → 重试 `accept` → 再重新打开预留 fd。
+
+**证据**：代码路径存在，**未在真实 fd 耗尽环境下复现**（需要 `ulimit -n` 压到很低再灌连接）。标为防御性修复。
+
+---
+
+## 12. `server.cpp` 与 `main.cpp` 各有一个 `main`
+
+**现象**：`main.cpp` 原本 `#include "server.cpp"`，而 `server.cpp` 自带 `int main(...)`。
+
+**发现方式**：审查编译单元构成时发现同一份源码被包含两次。
+
+**根因**：类定义与 `main` 混在同一个 `.cpp`，靠 `#include .cpp` 复用，是典型的"能编译但结构错"。
+
+**修法**：拆成 `server.hpp`（类声明）+ `server.cpp`（实现，无 `main`）+ `main.cpp`（唯一入口）。
+
+**证据**：`g++ ... channel.cpp connection.cpp eventloop.cpp server.cpp main.cpp -o main` 通过。
+
+---
+
+## 13. 编译命令不含 `main.cpp` 时链接通过，加进就冲突
+
+**现象**：用户原命令
+
+```sh
+g++ -g -Wall -Wextra -std=c++17 -fsanitize=address \
+    channel.cpp connection.cpp eventloop.cpp server.cpp -o main
+```
+
+一直能编过（因为 `main` 在 `server.cpp` 里）；拆出 `main.cpp` 后不改命令会 `undefined reference to main`。
+
+**发现方式**：拆分后第一次编译失败。
+
+**根因**：入口位置变了，编译单元列表没跟着变。
+
+**修法**：文档与脚本统一为含 `main.cpp` 的命令。
+
+**证据**：新命令 `exit=0`，零警告。
+
+---
+
+## 14. `std::sort` 未 `#include <algorithm>`
+
+**现象**：
+
+```
+error: 'sort' is not a member of 'std'; did you mean 'qsort'?
+```
+
+**发现方式**：编译 `test_client.cpp`（写 RTT 分位数统计时）。
+
+**根因**：只 include 了 `<vector>`/`<chrono>` 等，漏了 `<algorithm>`。
+
+**修法**：补 `#include <algorithm>`。
+
+**证据**：`client build=0`，零警告。
+
+---
+
+## 15. CRLF/LF 混用让按文本匹配的补丁脚本静默失败
+
+**现象**：
+
+```
+AssertionError: tmp/connection.cpp pattern not found
+```
+
+同一段代码肉眼可见地存在，但 `str.replace` 匹配不到。
+
+**发现方式**：逐文件统计行尾：
+
+```
+connection.cpp CRLF count=135 bare LF=0
+channel.cpp    CRLF count=0   bare LF=47
+```
+
+同目录下两套行尾并存。
+
+**根因**：脚本用 `newline=""` 读（保留原始 `\r\n`），而模式串是 `\n`，必然匹配失败。
+
+**修法/规避**：
+- 补丁脚本读文件时用默认模式（CRLF 自动归一化为 `\n`），或用 `edit` 工具做字面替换
+- 改完核对行尾未被破坏
+
+**证据**：改为默认模式读取后 `reverted OK`，编译通过。
+
+---
+
+## 16. `-fanalyzer` 报的 leak 是 `operator[]` 误报
+
+**现象**：
+
+```
+warning: leak of '__alloc.std::__new_allocator<...>::allocate(__n, 0)'
+         [CWE-401] [-Wanalyzer-malloc-leak]
+路径经过 server.cpp:83 → server.cpp:91-92（unordered_map::operator[]）
+```
+
+**发现方式**：GCC 静态分析报警后，用 ASan `detect_leaks=1` 跑完整压测 + 优雅退出，读泄漏报告。
+
+**根因**：`-fanalyzer` 对 `std::unordered_map::operator[]`（可能插入新节点）的路径建模不完整，把"可能插入"当作"必然泄漏"。
+
+**结论**：ASan 实测 0 泄漏（`LeakSanitizer` 无输出），判定为编译器误报。**不要据此改代码。**
+
+**证据**：全量压测后 `grep -c LeakSanitizer` = 0；进程 `FD=16` 稳定。
+
+---
+
+## 17. 每包 `cout` 拖慢单线程事件循环
+
+**现象**：压测吞吐只有 ~1900 req/s，且 stdout 被刷屏。
+
+**发现方式**：审查 `msg_cb_` 回调，发现每个包都 `cout <<`。单线程 Reactor 里，同步 stdout 写在事件循环线程上。
+
+**根因**：`std::cout` 默认与 C stdio 同步、带锁、可能阻塞，在热路径上是灾难。
+
+**修法**：加编译期开关 `DSH_LOG_PER_PACKET`（`config.hpp`，默认 0），逐包日志默认关闭。
+
+**证据**（同一台机器、同一份客户端）：
+
+```
+开日志: seq ~1900 req/s
+关日志: seq 10802 req/s，pipeline 156151 req/s
+```
+
+---
+
+## 18. 魔法数字散落各处，扩容要改源码
+
+**现象**：`backlog 64`、`events[64]`、`buf[4096]`、`Buffer(1024)`、`worker=4`、`MAX_BODY_LEN 1024` 分散在 5 个文件里，想调大帧上限或线程数必须改源码。
+
+**发现方式**：做多线程改造时逐个文件找硬编码。
+
+**修法**：新增 `config.hpp` 集中收口，**编译期用 `-D` 覆盖，运行期用命令行参数**：
+
+| 参数 | 宏 | 默认 | 运行期 |
+|---|---|---|---|
+| 单帧 body 上限 | `DSH_MAX_BODY_LEN` | 1024 | — |
+| listen backlog | `DSH_BACKLOG` | 128 | 第 3 个参数 |
+| epoll 事件数组 | `DSH_EVENTS_MAX` | 64 | — |
+| recv 缓冲 | `DSH_READ_BUF_SIZE` | 4096 | — |
+| Buffer 初始容量 | `DSH_BUFFER_INIT_SIZE` | 1024 | — |
+| worker 线程数 | `DSH_WORKER_COUNT` | 4 | 第 2 个参数 |
+| 逐包日志 | `DSH_LOG_PER_PACKET` | 0 | — |
+
+加了 `static_assert` 校验范围（如 `MAX_BODY_LEN` 必须落在 `1..65535`，因为帧头 `length` 是 `uint16_t`）。
+
+**证据**：
+
+```
+-DDSH_WORKER_COUNT=7 -DDSH_BACKLOG=333 -DDSH_MAX_BODY_LEN=4096 ...
+--help 输出: workers=7 backlog=333 max_body=4096 ...
+2048B payload: seq=123 len=2048 match=True   # 默认上限会拒绝，覆盖后通过
+```
+
+---
+
+## 19. Python 客户端只解包不校验，掩盖了 seq bug
+
+**现象**：`test_client.py` 打印 `Seq=... 内容=...`，压测 10000 包全"成功"，但服务端 echo 的 `seq_id` 从头到尾都是错的（见 #4）。
+
+**发现方式**：用 C++ 探针按字段比对后，回看 Python 脚本 —— 它 `struct.unpack` 出 `seq_id` 后**只打印，从不比较**。
+
+**根因**：把"收到一个长度正确的帧"等同于"协议正确"。
+
+**修法**：三套脚本全部逐帧校验 `proto/type/seq/payload`：
+
+- `test_client.py`：`recv_frame()` 返回全字段，主循环逐项比对
+- `stress_client.py`：`recv_one(sock, exp_seq, exp_payload)` 三模式都传期望值
+- `_edge_test.py`：返回 `BAD-PROTO/BAD-TYPE/BAD-SEQ/BAD-BODY` 区分失败原因
+
+**证据**：带校验后 seq 1000/1000、pipeline 2000/2000、concurrent 400/400 全绿 —— 且这些脚本现在**能**发现 #4 那类 bug。
+
+---
+
+## 20. 对照实验没造出目标条件，两边都"通过"
+
+**现象**：为证明"半关闭丢数据"#6，第一次做的对照实验：
+
+| 版本 | 结果 |
+|---|---|
+| 旧逻辑（立即 close） | 300/300 帧，完整=True |
+| 新逻辑（延迟 close） | 300/300 帧，完整=True |
+
+两边都通过，看起来"这个 bug 不存在"。
+
+**发现方式**：反向追问"如果旧逻辑真的丢数据，为什么这里没丢？" → 检查实验步骤：客户端 `sendall` 后**立刻** `shutdown`，此时服务端还没读，`send_buf_` 是空的，自然没数据可丢。
+
+**根因**：没有制造出 `send_buf_` 积压这个**前提条件**。缺了前提，对照组是无效的。
+
+**修法**：改成"客户端只发不读，`sleep(1.0)` 等服务端回显写不出去而积压，再 `shutdown(SHUT_WR)`"，并把数据量提到 3000 帧。
+
+**证据**（改后）：
+
+```
+旧逻辑: 2661/3000 帧  完整=False    ← 丢 339 帧
+新逻辑: 3000/3000 帧  完整=True
+```
+
+**教训**：对照实验里"对照组没复现问题"有两种解释 —— 代码没问题，或者实验没造出条件。**必须先证明对照组能红，再去信实验组的绿。**
+
+---
+
+## 21. WSL 中普通 `&` 后台进程随命令结束退出
+
+**现象**：`./main 2222 &` 之后立刻测连接：
+
+```
+ConnectionRefusedError: [Errno 111] Connection refused
+```
+
+**发现方式**：`pgrep` 查不到进程，`server.err` 为空。
+
+**根因**：WSL 的交互式 shell 退出时会给作业控制下的子进程发 `SIGHUP`；`wsl -e sh -lc '...'` 每条命令是独立会话，命令结束即收尾。
+
+**修法**：用 `setsid` 脱离会话 + `nohup` 忽略挂断：
+
+```sh
+setsid env ASAN_OPTIONS=detect_leaks=1 nohup ./main_san 2222 \
+    >s.out 2>s.err < /dev/null &
+```
+
+**证据**：之后所有测试均能稳定连上；`pgrep -f "^./main_san 2222"` 可查到 pid。
+
+---
+
+## 22. 大 JSON 走 pwsh 管道会把宿主 shell 打挂
+
+**现象**：抓取网页后 `ConvertFrom-Json` 处理 25KB JSON，命令挂满 300 秒超时，随后：
+
+```
+The persistent pwsh shell was reset
+```
+
+**发现方式**：对比同一次抓取改用 `node` 一步读写文件 —— 立即返回。
+
+**根因**：pwsh 对大对象做管道/`ForEach-Object` 时会构造巨量中间对象；宿主里持久终端子进程就是 pwsh，它一崩宿主跟着受影响。这与之前记录过的 `FailFast 0x80131623` / 栈溢出 `0xC00000FD` 是同一类。
+
+**修法**：解析大体量数据改用 `node -e` 直接读写文件，单条命令输出压到很小（只打印长度、完成标志）。
+
+**证据**：`node` 版返回 `len=24849 complete=true`，耗时毫秒级。
+
+---
+
+## 23. 第三方给的 `Buffer::make_space` 本身有 bug
+
+**现象**：参考实现里搬移逻辑写的是
+
+```cpp
+read_index_ = 0;
+write_index_ = read_index_ + readable;   // read_index_ 此时已经是 0
+```
+
+搬移后 `write_index_` 恒等于 `readable`，看起来"碰巧对"，但语义错了 —— 它依赖"`read_index_` 此刻一定是 0"这个隐含前提，任何后续改动（例如改成保留偏移）都会静默错位，导致写入覆盖或数据丢失。
+
+**发现方式**：实现时逐行推演搬移前后的游标值，而不是照抄。
+
+**修法**：先算出 `readable`，再显式写
+
+```cpp
+size_t readable = readable_bytes();
+std::copy(begin() + read_index_, begin() + write_index_, begin());
+read_index_ = 0;
+write_index_ = readable;
+```
+
+**证据**：全量压测（含 2000 帧 pipeline、变长 payload）无数据错位；`pipeline 2000/2000` 逐帧校验通过。
+
+---
+
+## 附：尚未修复的已知隐患
+
+| 隐患 | 位置 | 触发条件 | 影响 |
+|---|---|---|---|
+| `EMFILE` 时 `open("/dev/null")` 失败后无兜底 | `server.cpp` `handle_new_connection` | fd 极限耗尽且无法新建 fd | 后续 `EMFILE` 无恢复手段 |
+| `Buffer::retrieve(len)` 超长时静默全清 | `buffer.hpp` | 调用方算错长度 | 静默丢数据（当前调用方长度均来自解析结果，安全） |
+| 停机与 accept 的竞态 | `server.cpp` 多线程版 | `stop()` 恰好发生在 `handle_new_connection` 中 | 连接建好但不被处理（fd 最终由析构释放） |
+| `epoll_ctl ADD` 失败只 `perror` | `eventloop.cpp` `update_channel` | fd 数超限/内存不足 | 服务器"假活"：在跑但某 fd 永远收不到事件 |
+| `recv_buf_` 理论上无上限 | `connection.cpp` | — | 实测被 `MAX_BODY_LEN` 隐式限制（合法头最多攒 1023 字节即凑齐），**未发现问题** |

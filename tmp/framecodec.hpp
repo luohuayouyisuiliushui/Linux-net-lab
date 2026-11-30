@@ -1,4 +1,5 @@
 #pragma once
+#include "config.hpp"
 #include <string>
 #include <cstring>
 #include <cstdint>
@@ -8,13 +9,14 @@
 using namespace std;
 // 与 C 版 proto.h / proto.c 对齐：8 字节定长头，length 是 **body 长度**（不是整帧长度）。
 // 偏移：0 protocol(1B) | 1 type(1B) | 2 length(2B, htons) | 4 seq_id(4B, htonl)
+// 职责：只做"解析/序列化"，绝不修改或消费底层缓冲区；消费由 Connection 用 Buffer::retrieve 完成。
 class FrameCodec {
 public:
     struct Header {
-        uint8_t  protocol;
-        uint8_t  type;
-        uint16_t length;   // body 长度，网络字节序
-        uint32_t seq_id;
+        uint8_t  protocol = 0;
+        uint8_t  type     = 0;
+        uint16_t length   = 0;   // body 长度（主机序，解析后填充）
+        uint32_t seq_id   = 0;   // 主机序
     };
     struct ParsedMessage {
         Header hdr;
@@ -22,56 +24,64 @@ public:
     };
     static constexpr uint8_t  PROTO_VERSION = 1;
     static constexpr uint8_t  TYPE_ECHO     = 1;
-    static constexpr uint16_t MAX_BODY_LEN  = 1024;   // 对齐 proto.h MAX_MSG_LEN
-    static_assert(sizeof(Header) == 8, "Header 必须是 8 字节，否则与 proto.c 的偏移对不上");
+    static constexpr uint16_t MAX_BODY_LEN  = DSH_MAX_BODY_LEN;   // 编译期可调，见 config.hpp
+    static constexpr size_t   HEADER_SIZE   = 8;
+    static_assert(HEADER_SIZE == 8, "头部固定 8 字节");
+
+    static size_t get_header_size() { return HEADER_SIZE; }
+
+    // 把 Header 序列化成 8 字节网络序（echo 原样回显时用）
+    static string serialize_header(const Header& hdr) {
+        string out(HEADER_SIZE, '\0');
+        out[0] = static_cast<char>(hdr.protocol);
+        out[1] = static_cast<char>(hdr.type);
+        uint16_t net_len = htons(hdr.length);
+        uint32_t net_seq = htonl(hdr.seq_id);
+        memcpy(&out[2], &net_len, sizeof(net_len));
+        memcpy(&out[4], &net_seq, sizeof(net_seq));
+        return out;
+    }
+
 private:
-    static constexpr size_t HEADER_SIZE = sizeof(Header);
-    bool bad_frame_ = false;      // 头部非法（版本错 / 长度越界）：置位后整条连接应断开
-    uint32_t seq_ = 1;
-    // 返回 body 长度；头部不足返回 nullopt；头部非法置 bad_frame_ 并返回 nullopt
-    optional<size_t> get_body_length(const string& data) const {
-        if(data.size() < HEADER_SIZE)
+    mutable bool bad_frame_ = false;   // 头部非法：置位后整条连接应断开
+
+    // 从 data[0..len) 逐字段解析头（不依赖结构体内存布局）；不足返回 nullopt；非法置 bad_frame_
+    optional<Header> parse_header(const char* data, size_t len) const {
+        if(len < HEADER_SIZE)
             return nullopt;
         Header hdr;
-        memcpy(&hdr, data.data(), HEADER_SIZE);
-        uint16_t body_len = ntohs(hdr.length);
-        if(hdr.protocol != PROTO_VERSION || body_len == 0 || body_len >= MAX_BODY_LEN) {
-            const_cast<FrameCodec*>(this)->bad_frame_ = true;
+        hdr.protocol = static_cast<uint8_t>(data[0]);
+        hdr.type     = static_cast<uint8_t>(data[1]);
+        uint16_t net_len = 0;
+        uint32_t net_seq = 0;
+        memcpy(&net_len, data + 2, sizeof(net_len));
+        memcpy(&net_seq, data + 4, sizeof(net_seq));
+        hdr.length = ntohs(net_len);
+        hdr.seq_id = ntohl(net_seq);
+        // 只接受已知类型：未知 type 视为非法帧，避免回显语义不明的数据
+        if(hdr.protocol != PROTO_VERSION || hdr.type != TYPE_ECHO ||
+           hdr.length == 0 || hdr.length >= MAX_BODY_LEN) {
+            bad_frame_ = true;
             return nullopt;
         }
-        return static_cast<size_t>(body_len);
+        return hdr;
     }
-    bool has_complete_frame(string& recv_buf_) const {
-        auto body = get_body_length(recv_buf_);
-        if(!body.has_value()) return false;
-        return recv_buf_.size() >= HEADER_SIZE + body.value();
-    }
+
 public:
     bool failed() const noexcept { return bad_frame_; }
-    optional<ParsedMessage> extract_frame(string& recv_buf_) {
+
+    // 纯解析：若 data 中含完整帧则返回消息（含 payload 副本），但不消费任何字节。
+    // 调用方解析成功后必须用 retrieve(HEADER_SIZE + payload.size()) 自行消费。
+    optional<ParsedMessage> parse_frame(const char* data, size_t len) const {
         if(bad_frame_) return nullopt;
-        if(!has_complete_frame(recv_buf_)) return nullopt;
-        size_t body_len = get_body_length(recv_buf_).value();
+        auto hdr = parse_header(data, len);
+        if(!hdr.has_value()) return nullopt;
+        size_t body = hdr->length;
+        if(len < HEADER_SIZE + body) return nullopt;   // 半包
+
         ParsedMessage msg;
-        memcpy(&msg.hdr, recv_buf_.data(), HEADER_SIZE);
-        msg.payload = recv_buf_.substr(HEADER_SIZE, body_len);
-        recv_buf_.erase(0, HEADER_SIZE + body_len);
+        msg.hdr = hdr.value();
+        msg.payload.assign(data + HEADER_SIZE, body);
         return msg;
-    }
-    // 超长载荷直接拒绝（返回空串），由调用方决定是否断开；不做截断，避免破坏帧边界
-    string pack(const string& payload) {
-        if(payload.empty() || payload.size() >= MAX_BODY_LEN) {
-            cerr << "[FrameCodec] payload 长度非法: " << payload.size() << endl;
-            return {};
-        }
-        Header hdr{};
-        hdr.protocol = PROTO_VERSION;
-        hdr.type     = TYPE_ECHO;
-        hdr.length   = htons(static_cast<uint16_t>(payload.size()));
-        hdr.seq_id   = htonl(seq_++);
-        string packet;
-        packet.append(reinterpret_cast<const char*>(&hdr), HEADER_SIZE);
-        packet.append(payload);
-        return packet;
     }
 };

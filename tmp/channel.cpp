@@ -11,6 +11,11 @@ void Channel::enable_writing() {
     loop_->update_channel(this);
 }
 
+void Channel::disable_reading() {
+    events_ &= ~EPOLLIN;
+    loop_->update_channel(this);
+}
+
 void Channel::disable_writing() {
     events_ &= ~EPOLLOUT;
     loop_->update_channel(this);
@@ -26,20 +31,21 @@ void Channel::handle_events() {
     // 先锁住 owner，保证本函数执行期间 this 不会被释放
     auto guard = tie_.lock();
 
-    if(revents_ & EPOLLERR) {
-        if(error_cb_) { error_cb_(); return; }
-        if(close_cb_) { close_cb_(); return; }
-    }
-    // 对端半关闭（EPOLLRDHUP）时缓冲区里可能还有数据，必须先交给读回调读干净，
-    // 由它读到 0 之后再收尾；直接 close 会丢掉最后一批数据并向对端发 RST
-    if(revents_ & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) {
+    // 出错/挂断时缓冲区可能还有残留数据：优先交给读回调处理干净，
+    // 由它读到错误或 0 之后再收尾。直接 close_cb 会丢掉数据并向对端发 RST。
+    // 没有 read_cb 的 Channel（如 wakeup fd）才直接走 error/close。
+    if(revents_ & (EPOLLERR | EPOLLIN | EPOLLRDHUP | EPOLLHUP)) {
         if(read_cb_) {
             read_cb_();
-        } else if(revents_ & (EPOLLRDHUP | EPOLLHUP)) {
-            if(close_cb_) { close_cb_(); return; }
+        } else if(revents_ & (EPOLLERR | EPOLLRDHUP | EPOLLHUP)) {
+            if(error_cb_) error_cb_();
+            else if(close_cb_) close_cb_();
+            return;
         }
     }
     if(revents_ & EPOLLOUT) {
-        if(write_cb_) write_cb_();
+        // read_cb 里可能已 handle_close -> disable_all 把 events_ 清零，
+        // revents_ 里残留的 EPOLLOUT 此时不能再触发 send
+        if((events_ & EPOLLOUT) && write_cb_) write_cb_();
     }
 }

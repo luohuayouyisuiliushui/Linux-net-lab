@@ -3,16 +3,68 @@
 #include <cstring>
 #include <cerrno>
 #include <cstdio>
+#include <sys/eventfd.h>
+#include <unistd.h>
 using namespace std;
+
 EventLoop::EventLoop() {
     epoll_fd_.reset(epoll_create1(0));
-    if(epoll_fd_.get() < 0) 
+    if(epoll_fd_.get() < 0)
         throw runtime_error("epoll_create1 failed: " + string(strerror(errno)));
+    wakeup_fd_.reset(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
+    if(wakeup_fd_.get() < 0)
+        throw runtime_error("eventfd failed: " + string(strerror(errno)));
+
+    // wakeup fd 注册进本 loop：可读时把任务队列 drain 出来执行
+    wakeup_channel_ = make_unique<Channel>(this, wakeup_fd_.get());
+    wakeup_channel_->set_read_callback([this]() { this->handle_wakeup(); });
+    wakeup_channel_->enable_reading();
 }
+
+EventLoop::~EventLoop() = default;
+
+void EventLoop::wakeup() {
+    uint64_t one = 1;
+    ssize_t n = ::write(wakeup_fd_.get(), &one, sizeof(one));
+    if(n != sizeof(one) && errno != EAGAIN)
+        perror("eventfd write failed");
+}
+
+void EventLoop::run_in_loop(Task task) {
+    {
+        lock_guard<mutex> lock(mutex_);
+        pending_tasks_.push_back(std::move(task));
+    }
+    wakeup();
+}
+
+void EventLoop::quit() {
+    stopping_.store(true);
+    wakeup();
+}
+
+void EventLoop::handle_wakeup() {
+    uint64_t val;
+    ssize_t n = ::read(wakeup_fd_.get(), &val, sizeof(val));
+    if(n != sizeof(val) && errno != EAGAIN)
+        perror("eventfd read failed");
+    process_tasks();
+}
+
+void EventLoop::process_tasks() {
+    vector<Task> tasks;
+    {
+        lock_guard<mutex> lock(mutex_);
+        tasks.swap(pending_tasks_);
+    }
+    for(auto& t : tasks)
+        if(t) t();
+}
+
 void EventLoop::loop() {
-    struct epoll_event events[64];
-    while(!quit_) {
-        int n = epoll_wait(epoll_fd_.get(), events, 64, -1);
+    struct epoll_event events[DSH_EVENTS_MAX];
+    while(!stopping_.load()) {
+        int n = epoll_wait(epoll_fd_.get(), events, DSH_EVENTS_MAX, -1);
         if(n < 0) {
             if(errno == EINTR) continue;
             perror("epoll_wait failed");
@@ -24,7 +76,9 @@ void EventLoop::loop() {
             active_channel->handle_events();
         }
     }
+    process_tasks();   // 退出前把残留任务清掉
 }
+
 void EventLoop::update_channel(Channel* channel) {
     int fd = channel->fd();
     if(channel->events() == 0) {
@@ -37,7 +91,6 @@ void EventLoop::update_channel(Channel* channel) {
     ev.data.ptr = channel;
     if(epoll_ctl(epoll_fd_.get(), EPOLL_CTL_MOD, fd, &ev) < 0) {
         if(errno == ENOENT) {
-            // 首次注册：MOD 找不到该 fd 就走 ADD
             if(epoll_ctl(epoll_fd_.get(), EPOLL_CTL_ADD, fd, &ev) < 0)
                 perror("epoll_ctl ADD failed");
         } else {
@@ -47,7 +100,6 @@ void EventLoop::update_channel(Channel* channel) {
 }
 
 void EventLoop::remove_channel(Channel* channel) {
-    // disable_all() 已经把 fd 摘掉时这里会 ENOENT，属正常幂等收尾，不该报错
     if(epoll_ctl(epoll_fd_.get(), EPOLL_CTL_DEL, channel->fd(), nullptr) < 0
        && errno != ENOENT && errno != EBADF)
         perror("epoll_ctl DEL failed");

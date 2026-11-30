@@ -1,7 +1,9 @@
 #pragma once 
+#include "config.hpp"
 #include "uniquefd.hpp"
 #include "framecodec.hpp"
 #include "channel.hpp"
+#include "buffer.hpp"
 #include <memory>
 #include <functional>
 #include <string>
@@ -13,7 +15,8 @@ public:
     ~Connection();
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
-    void send_message(const string& payload);
+    // 原样回显：沿用请求帧头（seq/type/length），不做重新封包
+    void echo_message(const FrameCodec::ParsedMessage& msg);
     void connect_established();
     Channel* get_channel() { return channel_.get();}
 private:
@@ -25,9 +28,11 @@ private:
     UniqueFd fd_;
     unique_ptr<Channel> channel_;
     FrameCodec codec_;
-    string send_buf_;
-    string recv_buf_;
+    Buffer send_buf_;
+    Buffer recv_buf_;
     MessageCallback msg_cb_;
     CloseCallback close_cb_;
     bool closed_ = false;
+    // 对端已半关闭：发送缓冲排空后立即收尾（避免丢掉最后一批回显）
+    bool close_after_flush_ = false;
 };

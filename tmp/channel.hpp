@@ -41,6 +41,7 @@ public:
     bool is_none_event() const { return events_ == 0;}
     void enable_reading();
     void enable_writing();
+    void disable_reading();
     void disable_writing();
     void disable_all();
     void handle_events();

@@ -30,8 +30,8 @@
 | 6 | 半关闭 | `recv()==0` 直接 close，丢掉 `send_buf_` 里未发出的回显 | 已修 |
 | 7 | 半关闭 | ET 模式下读到 EOF 不禁读会反复触发 `EPOLLIN` | 已修 |
 | 8 | 阻塞 | `send()` 返回 0 时 `flush_send_buf` 死循环 | 已修 |
-| 9 | 多线程 | `run()` 非信号返回时 `sigwait` 线程永久阻塞 | 已修 |
-| 10 | 多线程 | `epoll_wait` 阻塞中无法被其它线程叫停，必须 eventfd 唤醒 | 已修 |
+| 9 | 停机 | `run()` 非信号返回时 `sigwait` 线程永久阻塞 | 已修 |
+| 10 | 并发 | `epoll_wait` 阻塞中无法被其它线程叫停，必须 eventfd 唤醒 | 已修 |
 | 11 | accept | ET 模式下 `EMFILE` 后连接饥饿 | 已修 |
 | 12 | 构建 | `server.cpp` 与 `main.cpp` 各有一个 `main` | 已修 |
 | 13 | 构建 | 编译命令不含 `main.cpp` 时链接通过，加进就冲突 | 已修 |
@@ -255,15 +255,15 @@ if(signal_thread.joinable()) {
 
 ## 10. `epoll_wait` 阻塞中无法被其它线程叫停，必须 eventfd 唤醒
 
-**现象**：多线程改造时，主线程调 `stop()` 置了停止标志，但 `epoll_wait(..., -1)` 仍永久阻塞，线程不退出。
+**现象**：在中断处理里调 `stop()` 把停止标志置为 true，但阻塞在 `epoll_wait(..., -1)` 上的线程不会因此返回，进程退不掉。
 
 **发现方式**：实现 `quit()` 时发现只置 `atomic` 标志无法打断阻塞的系统调用。
 
 **根因**：`epoll_wait` 的阻塞点在内核，用户态标志对它不可见。
 
-**修法**：每个 `EventLoop` 建 `eventfd(0, EFD_NONBLOCK|EFD_CLOEXEC)` 并注册进自己的 epoll；`quit()`/`run_in_loop()` 都 `write(eventfd, 1)` 唤醒。唤醒后先 `read` 清计数，再处理任务队列。
+**修法**：`EventLoop` 建一个 `eventfd(0, EFD_NONBLOCK|EFD_CLOEXEC)` 并注册进 epoll；`quit()` 置标志后 `write(eventfd, 1)` 唤醒。唤醒后先 `read` 把计数读掉，否则 eventfd 一直是可读的，ET 模式下会反复触发。
 
-**证据**：多线程版接受 SIGTERM 后 6 个线程（1 主 + 4 worker + 1 信号）全部退出；`ASan` 无泄漏。
+**证据**：服务端收到 SIGTERM 后 `epoll_wait` 立即返回、循环退出；`ASan` 无泄漏。
 
 ---
 
@@ -358,8 +358,7 @@ channel.cpp     CRLF count=0    bare LF=47
 1. 用 `.gitattributes` 锁定行尾：
 
 ```
-tmp/**          text eol=lf
-tmp-single/**   text eol=lf
+epoll-server/**  text eol=lf
 *.sh            text eol=lf
 *.o             binary
 ```
@@ -412,9 +411,9 @@ warning: leak of '__alloc.std::__new_allocator<...>::allocate(__n, 0)'
 
 ## 18. 魔法数字散落各处，扩容要改源码
 
-**现象**：`backlog 64`、`events[64]`、`buf[4096]`、`Buffer(1024)`、`worker=4`、`MAX_BODY_LEN 1024` 分散在 5 个文件里，想调大帧上限或线程数必须改源码。
+**现象**：`backlog`、`events[64]`、`buf[4096]`、`Buffer(1024)`、`MAX_BODY_LEN 1024` 分散在多个文件里，想调大帧上限或线程数必须改源码。
 
-**发现方式**：做多线程改造时逐个文件找硬编码。
+**发现方式**：调整帧上限时逐个文件找硬编码，发现同一个数字在多处重复定义。
 
 **修法**：新增 `config.hpp` 集中收口，**编译期用 `-D` 覆盖，运行期用命令行参数**：
 
@@ -425,7 +424,6 @@ warning: leak of '__alloc.std::__new_allocator<...>::allocate(__n, 0)'
 | epoll 事件数组 | `NET_EVENTS_MAX` | 64 | — |
 | recv 缓冲 | `NET_READ_BUF_SIZE` | 4096 | — |
 | Buffer 初始容量 | `NET_BUFFER_INIT_SIZE` | 1024 | — |
-| worker 线程数 | `NET_WORKER_COUNT` | 4 | 第 2 个参数 |
 | 逐包日志 | `NET_LOG_PER_PACKET` | 0 | — |
 
 加了 `static_assert` 校验范围（如 `MAX_BODY_LEN` 必须落在 `1..65535`，因为帧头 `length` 是 `uint16_t`）。

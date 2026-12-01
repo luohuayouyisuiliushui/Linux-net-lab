@@ -3,8 +3,7 @@
 #
 # 只约束 tmp/ 与 tmp-single/，不影响仓库其它历史目录。
 
-tmp/**     text eol=lf
-tmp-single/** text eol=lf
+epoll-server/** text eol=lf
 
 # 脚本必须 LF：CRLF 的 shebang 在 WSL 下会报 bad interpreter
 *.sh       text eol=lf

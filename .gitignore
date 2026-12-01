@@ -46,20 +46,12 @@ vgcore.*
 /tracert_epoll_mini
 /tmp/test_fd
 
-# tmp/ C++17 reactor 重构编译产物 [11-27]
-/tmp/server
-
-# tmp / tmp-single 编译产物与测试日志 [12-01]
-# tmp / tmp-single 构建产物（Makefile 统一输出到 build/ 与 build-asan/）
-/tmp/build/
-/tmp/build-asan/
-/tmp-single/build/
-/tmp-single/build-asan/
+# epoll-server 构建产物与测试日志 [12-01]
+/epoll-server/build/
+/epoll-server/build-asan/
 # 运行日志：目录入库，内容不入库
-/tmp/logs/*
-/tmp-single/logs/*
-!/tmp/logs/.gitkeep
-!/tmp-single/logs/.gitkeep
+/epoll-server/logs/*
+!/epoll-server/logs/.gitkeep
 
 # 根目录临时网络实验脚本与输出（支路调试产物，不入库）[11-21]
 /_*.sh

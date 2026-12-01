@@ -1,11 +1,12 @@
 # Linux-net-lab
 
-Linux 网络编程的练习与完整项目实现。语言以 C / C++ 为主，运行环境为 WSL 或 Ubuntu。
+Linux 网络编程的练习与项目实现。语言以 C / C++ 为主，运行环境为 WSL 或 Ubuntu。
 
 ## 目录结构
 
 ```
 Linux-net-lab/
+├── epoll-server/      epoll ET echo 服务器（C++17，含单元测试与端到端测试）
 ├── projects/          分阶段练习，从阻塞 echo 逐步演进到 epoll + 线程池
 │   ├── echo/              process-server（多进程）/ pthread-server（多线程）
 │   ├── fork-echo/         P1 多进程 echo
@@ -19,40 +20,34 @@ Linux-net-lab/
 │   ├── use_after_free/    释放后使用
 │   ├── infinite_loop/     死循环
 │   └── zombie_process/    僵尸进程
-├── tmp/               多线程 epoll ET 服务器（完整实现）
-├── tmp-single/        单线程 epoll ET 服务器（完整实现）
 └── PITFALLS.md        开发全程踩过的坑，按"现象 → 发现方式 → 根因 → 修法 → 证据"记录
 ```
 
-## 两个完整版本
+## epoll-server
 
-`tmp/` 与 `tmp-single/` 是同一个 echo 服务器的两种事件循环组织方式，协议、缓冲区、编解码、连接状态机完全相同，便于对照：
+单线程 Reactor：一个 `epoll` 实例同时管理 listen fd 与全部连接 fd，ET 模式，
+所有 fd 非阻塞，读写循环到 `EAGAIN`。8 字节定长帧，逐帧校验回显。
 
-| 项目 | `tmp/` 多线程 | `tmp-single/` 单线程 |
-|---|---|---|
-| 事件循环 | 1 个 accept loop + N 个 worker loop | 1 个 loop 同时处理 accept 与读写 |
-| 线程数 | 1 + N + 1 | 1 |
-| 连接表 | 每个 worker 一张，无锁 | Server 内一张 |
-| 跨线程投递 | `run_in_loop` + eventfd | 不需要 |
-| 命令行 | `-p` `-w` `-b` | `-p` `-b` |
-
-两者都有独立 README，说明架构、协议、配置项与测试方式：
-
-- [tmp/README.md](tmp/README.md)
-- [tmp-single/README.md](tmp-single/README.md)
-
-## 构建与运行
-
-每个子目录自带 Makefile，进入目录执行即可：
-
-```sh
-cd tmp && make && make test
-cd tmp-single && make && make test
+```
+include/    config.hpp uniquefd.hpp buffer.hpp framecodec.hpp
+            channel.hpp eventloop.hpp connection.hpp server.hpp
+src/        channel.cpp connection.cpp eventloop.cpp server.cpp main.cpp
+test/       test_client.cpp test_client.py run_tests.sh
+logs/       运行日志（内容不入库）
 ```
 
-`projects/` 与 `bug-lab/` 下的每个小项目同样各自带 Makefile 或 makefile。
+```sh
+cd epoll-server
+make            # 编译服务端与测试客户端
+make unit       # 单元测试（Buffer / FrameCodec，2069 条断言，无需服务端）
+make test       # 单元测试 + 端到端全量
+make asan       # ASan+UBSan 版本
+make run ARGS="-p 2222"
+```
 
-## 协议（tmp 与 tmp-single）
+详细说明见 [epoll-server/README.md](epoll-server/README.md)。
+
+## 协议
 
 8 字节定长头 + body，网络字节序：
 
@@ -60,10 +55,16 @@ cd tmp-single && make && make test
 protocol(1B) | type(1B) | length(2B) | seq_id(4B) | body
 ```
 
-`length` 是 body 长度。`protocol` 固定 `0x01`，`type` 固定 `0x01`（echo）。回显原样保留请求头字段。
+`length` 是 body 长度。`protocol` 固定 `0x01`，`type` 固定 `0x01`（echo）。
+回显原样保留请求头字段。
+
+## 构建
+
+每个子目录自带 Makefile，进入目录执行即可。`projects/` 与 `bug-lab/` 下的
+小项目同样各自带 Makefile 或 makefile。
 
 ## 文档
 
 - [PITFALLS.md](PITFALLS.md) —— 踩坑手册，22 条，含未修复隐患清单
-- `projects/fork-echo/README.md`、`projects/p3-sync-hardening/README.md` —— 阶段练习的说明
-- `tmp/README.md`、`tmp-single/README.md` —— 两个完整版本的详细文档
+- [epoll-server/README.md](epoll-server/README.md) —— 服务器的架构、配置、测试说明
+- `projects/fork-echo/README.md`、`projects/p3-sync-hardening/README.md` —— 阶段练习说明

@@ -63,6 +63,7 @@
 
 ```sh
 make            # 编译服务端与测试客户端到 build/
+make unit       # 单元测试（Buffer / FrameCodec，不需要服务端）
 make asan       # ASan+UBSan 版本 -> build-asan/
 make clean      # 清理构建产物
 make help       # 显示可调参数当前值
@@ -96,10 +97,13 @@ make run ARGS="-p 2222"
 ## 测试
 
 ```sh
-make test
+make test      # 单元测试 + 端到端全量
+make unit      # 只跑单元测试（毫秒级，不需要服务端）
 ```
 
-启动服务端、等待端口就绪、依次跑 C++ 四种模式与 Python 三套用例，最后检查日志中是否有 sanitizer 报错。
+`make unit` 覆盖 `Buffer` 的游标推进、搬移、扩容、长循环，以及 `FrameCodec` 的字节序、半包、非法 protocol/type/length、粘性失败、多帧连续解析，共 2000+ 断言。
+
+`make test` 先跑单元测试，再启动服务端、等待端口就绪、依次跑 C++ 四种模式与 Python 三套用例，最后检查日志中是否有 sanitizer 报错。
 
 单独跑：
 

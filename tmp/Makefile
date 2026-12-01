@@ -50,9 +50,12 @@ SERVER_BIN  := $(BUILD_DIR)/epoll_server
 CLIENT_SRC := $(TEST_DIR)/test_client.cpp
 CLIENT_BIN := $(BUILD_DIR)/test_client
 
+UNIT_SRC := $(TEST_DIR)/unit_test.cpp
+UNIT_BIN := $(BUILD_DIR)/unit_test
+
 HEADERS := $(wildcard $(INC_DIR)/*.hpp)
 
-.PHONY: all server client asan run test clean help
+.PHONY: all server client unit asan run test clean help
 
 all: server client
 
@@ -71,6 +74,13 @@ $(SERVER_BIN): $(SERVER_OBJS)
 $(CLIENT_BIN): $(CLIENT_SRC) $(HEADERS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) $< -o $@ $(LDLIBS)
 
+$(UNIT_BIN): $(UNIT_SRC) $(HEADERS) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(DEFINES) $(LDFLAGS) $< -o $@ $(LDLIBS)
+
+# 单元测试：纯逻辑，不需要启动服务端、不占端口
+unit: $(UNIT_BIN)
+	@./$(UNIT_BIN)
+
 # ASan+UBSan 构建：独立目录，避免与普通构建混用
 asan:
 	$(MAKE) BUILD_DIR=build-asan \
@@ -82,7 +92,7 @@ run: $(SERVER_BIN)
 	@mkdir -p $(LOG_DIR)
 	./$(SERVER_BIN) $(ARGS) > $(LOG_DIR)/server.log 2>&1
 
-test: all
+test: all unit
 	@sh $(TEST_DIR)/run_tests.sh
 
 clean:
@@ -90,6 +100,7 @@ clean:
 
 help:
 	@echo "make                  编译服务端与测试客户端"
+	@echo "make unit             单元测试（Buffer / FrameCodec，无需服务端）"
 	@echo "make asan             ASan+UBSan 构建（build-asan/）"
 	@echo "make run ARGS=\"-p 2222\"  启动服务，日志写入 $(LOG_DIR)/server.log"
 	@echo "make test             端到端测试"

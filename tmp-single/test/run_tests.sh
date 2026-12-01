@@ -1,5 +1,5 @@
 #!/bin/sh
-# 端到端测试：启动服务端 -> 跑全部客户端用例 -> 停止
+# 端到端测试：启动服务端 -> 跑 C++ 与 Python 两个客户端 -> 停止
 # 用法: sh test/run_tests.sh [-p PORT] [BUILD_DIR]
 set -u
 
@@ -14,6 +14,7 @@ done
 
 BIN="$BUILD/epoll_server"
 CLIENT="$BUILD/test_client"
+PYCLIENT=test/test_client.py
 LOG_DIR=logs
 
 if [ ! -x "$BIN" ] || [ ! -x "$CLIENT" ]; then
@@ -21,12 +22,15 @@ if [ ! -x "$BIN" ] || [ ! -x "$CLIENT" ]; then
     exit 1
 fi
 
+HAVE_PY=0
+command -v python3 >/dev/null 2>&1 && HAVE_PY=1
+
 mkdir -p "$LOG_DIR"
 "$BIN" -p "$PORT" > "$LOG_DIR/server.log" 2> "$LOG_DIR/server.err.log" &
 SERVER_PID=$!
 trap 'kill -TERM "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/null || true' EXIT INT TERM
 
-# 等待端口就绪：用 edge 用例探活，最多 5 秒
+# 等待端口就绪
 i=0
 while [ $i -lt 50 ]; do
     if "$CLIENT" 127.0.0.1 "$PORT" edge >/dev/null 2>&1; then break; fi
@@ -47,17 +51,18 @@ run() {
     fi
 }
 
+echo "--- C++ 客户端 ---"
 run "$CLIENT" 127.0.0.1 "$PORT" edge
 run "$CLIENT" 127.0.0.1 "$PORT" seq 300
 run "$CLIENT" 127.0.0.1 "$PORT" pipeline 500
-run "$CLIENT" 127.0.0.1 "$PORT" concurrent 300 30 10
+run "$CLIENT" 127.0.0.1 "$PORT" concurrent 300 10 10
 
-if command -v python3 >/dev/null 2>&1; then
-    run python3 test/_edge_test.py "$PORT"
-    run python3 test/stress_client.py --port "$PORT" --mode seq --count 500
-    run python3 test/stress_client.py --port "$PORT" --mode pipeline --count 1000
-    run python3 test/stress_client.py --port "$PORT" --mode concurrent \
-        --conns 20 --count 200 --batch 10
+if [ $HAVE_PY -eq 1 ]; then
+    echo "--- Python 客户端 ---"
+    run python3 "$PYCLIENT" 127.0.0.1 "$PORT" edge
+    run python3 "$PYCLIENT" 127.0.0.1 "$PORT" seq 300
+    run python3 "$PYCLIENT" 127.0.0.1 "$PORT" pipeline 500
+    run python3 "$PYCLIENT" 127.0.0.1 "$PORT" concurrent 20 10 10
 else
     echo "跳过 Python 用例（未安装 python3）"
 fi

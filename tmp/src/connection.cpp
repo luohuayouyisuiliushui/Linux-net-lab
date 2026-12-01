@@ -24,6 +24,12 @@ Connection::~Connection() {
 
 void Connection::connect_established() {
     channel_->enable_reading();
+    // epoll_ctl 注册失败时内核根本没在监听这个 fd，留着就是"假活"连接：
+    // 客户端能 connect 成功但永远收不到回显。直接关掉，让对端立刻感知。
+    if(!channel_->registered()) {
+        cerr << "[Connection] epoll 注册失败，关闭连接 FD=" << fd_.get() << endl;
+        handle_close();
+    }
 }
 
 void Connection::echo_message(const FrameCodec::ParsedMessage& msg) {

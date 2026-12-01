@@ -48,10 +48,9 @@
 │   ├── server.cpp
 │   └── main.cpp            唯一入口：命令行解析 + 信号处理
 ├── test/                 测试
+│   ├── unit_test.cpp       单元测试（Buffer / FrameCodec，无需服务端）
 │   ├── test_client.cpp     C++ 客户端（seq / pipeline / concurrent / edge）
-│   ├── test_client.py      单连接顺序压测
-│   ├── stress_client.py    三模式压测（seq / pipeline / concurrent）
-│   ├── _edge_test.py       边界行为用例
+│   ├── test_client.py      Python 客户端（同四模式，逐字段校验）
 │   └── run_tests.sh        end-to-end 测试脚本
 ├── logs/                 运行日志（不入库）
 └── build/                构建产物（不入库）
@@ -110,8 +109,8 @@ make unit      # 只跑单元测试（毫秒级，不需要服务端）
 ```sh
 ./build/test_client 127.0.0.1 2222 edge
 ./build/test_client 127.0.0.1 2222 concurrent 300 30 10
-python3 test/_edge_test.py 2222
-python3 test/stress_client.py --port 2222 --mode pipeline --count 1000
+python3 test/test_client.py 127.0.0.1 2222 edge
+python3 test/test_client.py 127.0.0.1 2222 concurrent 20 10 10
 ```
 
 所有客户端都**逐帧校验**回显的 `protocol`/`type`/`seq_id`/`payload`。

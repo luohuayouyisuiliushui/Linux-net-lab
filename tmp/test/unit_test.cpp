@@ -219,18 +219,19 @@ static void test_codec_zero_length() {
 }
 
 static void test_codec_oversize() {
-    case_begin("codec: length 达到上限判定坏帧");
+    case_begin("codec: length 超过上限判定坏帧");
     FrameCodec codec;
-    string frame = make_frame(1, 1, FrameCodec::MAX_BODY_LEN, 1, "");
+    uint16_t over = static_cast<uint16_t>(FrameCodec::MAX_BODY_LEN + 1);
+    string frame = make_frame(1, 1, over, 1, "");
     auto msg = codec.parse_frame(frame.data(), frame.size());
     CHECK(!msg.has_value());
     CHECK(codec.failed());
 }
 
-static void test_codec_max_len_minus_one() {
-    case_begin("codec: length == MAX-1 是合法上限");
+static void test_codec_max_len_exact() {
+    case_begin("codec: length == MAX 是合法上限（不是 MAX-1）");
     FrameCodec codec;
-    uint16_t len = FrameCodec::MAX_BODY_LEN - 1;
+    uint16_t len = FrameCodec::MAX_BODY_LEN;
     string payload(len, 'z');
     string frame = make_frame(1, 1, len, 5, payload);
     auto msg = codec.parse_frame(frame.data(), frame.size());
@@ -312,7 +313,7 @@ int main() {
     test_codec_bad_type();
     test_codec_zero_length();
     test_codec_oversize();
-    test_codec_max_len_minus_one();
+    test_codec_max_len_exact();
     test_codec_failure_is_sticky();
     test_codec_multiple_frames();
     test_codec_straddle_feed();

@@ -69,7 +69,12 @@ void EpollServer::handle_new_connection() {
             if(errno == EMFILE || errno == ENFILE) {
                 if(idle_fd_ >= 0) { ::close(idle_fd_); idle_fd_ = -1; }
                 conn_fd = accept(listen_fd_.get(), nullptr, nullptr);
-                if(idle_fd_ < 0) idle_fd_ = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+                if(idle_fd_ < 0) {
+                    idle_fd_ = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+                    if(idle_fd_ < 0)
+                        cerr << "[Server] 警告: 预留 fd 重建失败（" << strerror(errno)
+                             << "），下次 fd 耗尽将无兜底" << endl;
+                }
                 if(conn_fd < 0) { perror("accept (EMFILE retry)"); return; }
             } else {
                 perror("accept");

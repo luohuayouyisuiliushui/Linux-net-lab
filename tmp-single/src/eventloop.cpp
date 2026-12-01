@@ -14,23 +14,29 @@ EventLoop::EventLoop() {
     wakeup_fd_.reset(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
     if(wakeup_fd_.get() < 0)
         throw runtime_error("eventfd failed: " + string(strerror(errno)));
+
+    // wakeup fd 注册进本 loop：可读时把 eventfd 计数读掉即可，没有任务要跑
     wakeup_channel_ = make_unique<Channel>(this, wakeup_fd_.get());
     wakeup_channel_->set_read_callback([this]() { this->handle_wakeup(); });
     wakeup_channel_->enable_reading();
 }
+
 EventLoop::~EventLoop() = default;
 
 void EventLoop::handle_wakeup() {
     uint64_t val;
     ssize_t n = ::read(wakeup_fd_.get(), &val, sizeof(val));
-    if(n != sizeof(val) && errno != EAGAIN) perror("eventfd read failed");
+    if(n != sizeof(val) && errno != EAGAIN)
+        perror("eventfd read failed");
 }
 
 void EventLoop::quit() {
+    // 可从信号处理函数里调用：只有 atomic store 和 write()，都是 async-signal-safe
     stopping_.store(true);
     uint64_t one = 1;
     ssize_t n = ::write(wakeup_fd_.get(), &one, sizeof(one));
-    if(n != sizeof(one) && errno != EAGAIN) perror("eventfd write failed");
+    if(n != sizeof(one) && errno != EAGAIN)
+        perror("eventfd write failed");
 }
 
 void EventLoop::loop() {
@@ -55,6 +61,7 @@ void EventLoop::update_channel(Channel* channel) {
     if(channel->events() == 0) {
         if(epoll_ctl(epoll_fd_.get(), EPOLL_CTL_DEL, fd, nullptr) < 0 && errno != ENOENT)
             perror("epoll_ctl DEL failed");
+        channel->set_registered(false);
         return;
     }
     struct epoll_event ev{};
@@ -62,16 +69,23 @@ void EventLoop::update_channel(Channel* channel) {
     ev.data.ptr = channel;
     if(epoll_ctl(epoll_fd_.get(), EPOLL_CTL_MOD, fd, &ev) < 0) {
         if(errno == ENOENT) {
-            if(epoll_ctl(epoll_fd_.get(), EPOLL_CTL_ADD, fd, &ev) < 0)
+            if(epoll_ctl(epoll_fd_.get(), EPOLL_CTL_ADD, fd, &ev) < 0) {
                 perror("epoll_ctl ADD failed");
+                channel->set_registered(false);
+                return;
+            }
         } else {
             perror("epoll_ctl MOD failed");
+            channel->set_registered(false);
+            return;
         }
     }
+    channel->set_registered(true);
 }
 
 void EventLoop::remove_channel(Channel* channel) {
     if(epoll_ctl(epoll_fd_.get(), EPOLL_CTL_DEL, channel->fd(), nullptr) < 0
        && errno != ENOENT && errno != EBADF)
         perror("epoll_ctl DEL failed");
+    channel->set_registered(false);
 }

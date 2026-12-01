@@ -16,6 +16,9 @@ private:
     const int fd_;
     uint32_t events_ = 0;
     uint32_t revents_ = 0;
+    // 是否已成功注册进 epoll。events_ 只表达"期望订阅什么"，
+    // epoll_ctl 失败时 events_ 仍非 0，但内核根本没在监听这个 fd。
+    bool registered_ = false;
     ReadCallback read_cb_;
     WriteCallback write_cb_;
     CloseCallback close_cb_;
@@ -37,6 +40,8 @@ public:
     void set_error_callback(ErrorCallback cb) { error_cb_ = move(cb); }
     bool is_writing() const { return events_ & EPOLLOUT;}
     bool is_none_event() const { return events_ == 0;}
+    bool registered() const { return registered_; }
+    void set_registered(bool v) { registered_ = v; }
     void enable_reading();
     void enable_writing();
     void disable_reading();

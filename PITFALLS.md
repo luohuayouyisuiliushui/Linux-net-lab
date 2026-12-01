@@ -36,15 +36,14 @@
 | 12 | 构建 | `server.cpp` 与 `main.cpp` 各有一个 `main` | 已修 |
 | 13 | 构建 | 编译命令不含 `main.cpp` 时链接通过，加进就冲突 | 已修 |
 | 14 | 构建 | `std::sort` 未 `#include <algorithm>` | 已修 |
-| 15 | 工程 | CRLF/LF 混用让按文本匹配的补丁脚本静默失败 | 已规避 |
+| 15 | 工程 | CRLF/LF 混用导致文本匹配与 diff 失效 | 已修 |
 | 16 | 工程 | `-fanalyzer` 报的 leak 是 `operator[]` 误报 | 已核实 |
 | 17 | 性能 | 每包 `cout` 拖慢单线程事件循环 | 已修 |
 | 18 | 配置 | 魔法数字散落各处，扩容要改源码 | 已修 |
 | 19 | 测试 | Python 客户端只解包不校验，掩盖了 seq bug | 已修 |
 | 20 | 测试 | 对照实验没造出目标条件，两边都"通过" | 已规避 |
-| 21 | 环境 | WSL 中普通 `&` 后台进程随命令结束退出 | 已规避 |
-| 22 | 环境 | 大 JSON 走 pwsh 管道会把宿主 shell 打挂 | 已规避 |
-| 23 | 依赖 | 第三方给的 `Buffer::make_space` 本身有 bug | 已修 |
+| 21 | 环境 | WSL 中后台进程随父 shell 退出 | 已规避 |
+| 22 | 工程 | 参考实现的搬移逻辑依赖隐含前提 | 已修 |
 
 ---
 
@@ -335,32 +334,40 @@ error: 'sort' is not a member of 'std'; did you mean 'qsort'?
 
 ---
 
-## 15. CRLF/LF 混用让按文本匹配的补丁脚本静默失败
+## 15. CRLF/LF 混用导致文本匹配与 diff 失效
 
-**现象**：
-
-```
-AssertionError: tmp/connection.cpp pattern not found
-```
-
-同一段代码肉眼可见地存在，但 `str.replace` 匹配不到。
-
-**发现方式**：逐文件统计行尾：
+**现象**：同一目录下两套行尾并存：
 
 ```
-connection.cpp CRLF count=135 bare LF=0
-channel.cpp    CRLF count=0   bare LF=47
+connection.cpp  CRLF count=135  bare LF=0
+channel.cpp     CRLF count=0    bare LF=47
 ```
 
-同目录下两套行尾并存。
+后果有三类，都不报错，只是"静默不生效"：
 
-**根因**：脚本用 `newline=""` 读（保留原始 `\r\n`），而模式串是 `\n`，必然匹配失败。
+- 按行匹配的替换（sed / 脚本里的字符串替换）报 `pattern not found`，而代码肉眼可见地存在
+- `git diff` 把整文件标成变更，掩盖真正改动的几行
+- CRLF 的 shell 脚本在 Linux 下报 `bad interpreter: /bin/sh^M`
 
-**修法/规避**：
-- 补丁脚本读文件时用默认模式（CRLF 自动归一化为 `\n`），或用 `edit` 工具做字面替换
-- 改完核对行尾未被破坏
+**发现方式**：替换脚本报 `pattern not found`，但打开文件能看到目标代码；逐文件统计行尾才发现两套并存。
 
-**证据**：改为默认模式读取后 `reverted OK`，编译通过。
+**根因**：文件由不同平台/编辑器创建，Windows 侧写 CRLF、Linux 侧写 LF，仓库没有统一约束。
+
+**修法**：
+
+1. 用 `.gitattributes` 锁定行尾：
+
+```
+tmp/**          text eol=lf
+tmp-single/**   text eol=lf
+*.sh            text eol=lf
+*.o             binary
+```
+
+2. 脚本处理文本前先把行尾归一化，不要假定是 LF
+3. 改完核对行尾没被破坏
+
+**证据**：加入 `.gitattributes` 后 `git check-attr eol` 对全部源码文件返回 `lf`；此后 diff 不再出现整文件变更。
 
 ---
 
@@ -479,7 +486,7 @@ warning: leak of '__alloc.std::__new_allocator<...>::allocate(__n, 0)'
 
 ---
 
-## 21. WSL 中普通 `&` 后台进程随命令结束退出
+## 21. WSL 中后台进程随父 shell 退出
 
 **现象**：`./main 2222 &` 之后立刻测连接：
 
@@ -487,62 +494,45 @@ warning: leak of '__alloc.std::__new_allocator<...>::allocate(__n, 0)'
 ConnectionRefusedError: [Errno 111] Connection refused
 ```
 
-**发现方式**：`pgrep` 查不到进程，`server.err` 为空。
+**发现方式**：`pgrep` 查不到进程，服务的 `.err` 日志为空。
 
-**根因**：WSL 的交互式 shell 退出时会给作业控制下的子进程发 `SIGHUP`；`wsl -e sh -lc '...'` 每条命令是独立会话，命令结束即收尾。
+**根因**：父 shell 退出时会给作业控制下的子进程发 `SIGHUP`。在 WSL 里用非交互式方式执行命令（`sh -c '...'`）时，每条命令是独立会话，命令一结束就收尾，后台子进程跟着被挂断。
 
-**修法**：用 `setsid` 脱离会话 + `nohup` 忽略挂断：
+**修法**：`setsid` 脱离会话 + `nohup` 忽略挂断，并显式重定向三个标准流：
 
 ```sh
-setsid env ASAN_OPTIONS=detect_leaks=1 nohup ./main_san 2222 \
-    >s.out 2>s.err < /dev/null &
+setsid nohup ./main 2222 >server.log 2>server.err < /dev/null &
 ```
 
-**证据**：之后所有测试均能稳定连上；`pgrep -f "^./main_san 2222"` 可查到 pid。
+**证据**：之后所有测试均能稳定连上；`pgrep -f "./main 2222"` 可查到 pid。
 
 ---
 
-## 22. 大 JSON 走 pwsh 管道会把宿主 shell 打挂
+## 22. 参考实现的搬移逻辑依赖隐含前提
 
-**现象**：抓取网页后 `ConvertFrom-Json` 处理 25KB JSON，命令挂满 300 秒超时，随后：
-
-```
-The persistent pwsh shell was reset
-```
-
-**发现方式**：对比同一次抓取改用 `node` 一步读写文件 —— 立即返回。
-
-**根因**：pwsh 对大对象做管道/`ForEach-Object` 时会构造巨量中间对象；宿主里持久终端子进程就是 pwsh，它一崩宿主跟着受影响。这与之前记录过的 `FailFast 0x80131623` / 栈溢出 `0xC00000FD` 是同一类。
-
-**修法**：解析大体量数据改用 `node -e` 直接读写文件，单条命令输出压到很小（只打印长度、完成标志）。
-
-**证据**：`node` 版返回 `len=24849 complete=true`，耗时毫秒级。
-
----
-
-## 23. 第三方给的 `Buffer::make_space` 本身有 bug
-
-**现象**：参考实现里搬移逻辑写的是
+**现象**：照抄来的 `make_space` 里，搬移后是这么写游标的：
 
 ```cpp
 read_index_ = 0;
-write_index_ = read_index_ + readable;   // read_index_ 此时已经是 0
+write_index_ = read_index_ + readable;   // 此时 read_index_ 已是 0
 ```
 
-搬移后 `write_index_` 恒等于 `readable`，看起来"碰巧对"，但语义错了 —— 它依赖"`read_index_` 此刻一定是 0"这个隐含前提，任何后续改动（例如改成保留偏移）都会静默错位，导致写入覆盖或数据丢失。
+当前这个顺序碰巧是对的，但表达的是"`read_index_` 此刻一定是 0"这个隐含前提。
 
-**发现方式**：实现时逐行推演搬移前后的游标值，而不是照抄。
+**发现方式**：实现时逐行推演搬移前后的游标值，而不是直接把参考代码抄过来。
 
-**修法**：先算出 `readable`，再显式写
+**根因**：用"已经清零的变量"去表达"搬移后的写入位置"，语义上是错的。任何后续改动（比如为了保留偏移把清零挪到后面、或改成 `memmove` 到非零偏移）都会静默错位，表现为写入覆盖或数据丢失，而且编译器不会报错。
+
+**修法**：先保存可读长度，再显式赋值，不依赖任何中间状态：
 
 ```cpp
 size_t readable = readable_bytes();
-std::copy(begin() + read_index_, begin() + write_index_, begin());
+copy(begin() + read_index_, begin() + write_index_, begin());
 read_index_ = 0;
 write_index_ = readable;
 ```
 
-**证据**：全量压测（含 2000 帧 pipeline、变长 payload）无数据错位；`pipeline 2000/2000` 逐帧校验通过。
+**证据**：全量压测（含 2000 帧 pipeline、变长 payload）无数据错位；`pipeline 2000/2000` 逐帧校验通过。单元测试 `buffer: 尾部不足时搬移，数据顺序不能乱` 覆盖该路径。
 
 ---
 
@@ -550,8 +540,8 @@ write_index_ = readable;
 
 | 隐患 | 位置 | 触发条件 | 影响 |
 |---|---|---|---|
-| `EMFILE` 时 `open("/dev/null")` 失败后无兜底 | `server.cpp` `handle_new_connection` | fd 极限耗尽且无法新建 fd | 后续 `EMFILE` 无恢复手段 |
 | `Buffer::retrieve(len)` 超长时静默全清 | `buffer.hpp` | 调用方算错长度 | 静默丢数据（当前调用方长度均来自解析结果，安全） |
-| 停机与 accept 的竞态 | `server.cpp` 多线程版 | `stop()` 恰好发生在 `handle_new_connection` 中 | 连接建好但不被处理（fd 最终由析构释放） |
-| `epoll_ctl ADD` 失败只 `perror` | `eventloop.cpp` `update_channel` | fd 数超限/内存不足 | 服务器"假活"：在跑但某 fd 永远收不到事件 |
-| `recv_buf_` 理论上无上限 | `connection.cpp` | — | 实测被 `MAX_BODY_LEN` 隐式限制（合法头最多攒 1023 字节即凑齐），**未发现问题** |
+| `epoll_wait` 批量事件的 `data.ptr` 是裸指针 | `eventloop.cpp` `loop()` | 同批事件中前者销毁了后者对应的 Channel | 当前架构下连接之间不互相销毁，且 `handle_events` 全程有 `tie_` 钉住，走不到；若将来加"连接间联动"则必须先修 |
+| `recv_buf_` 理论上无上限 | `connection.cpp` | — | 实测被 `MAX_BODY_LEN` 隐式限制（合法头最多攒上限字节即凑齐），**未发现问题** |
+
+已修复（原先列在此表，本轮处理）：`EMFILE` 时预留 fd 重建失败现在会告警；停机与 accept 的竞态由 `run_in_loop` 返回 bool 解决；`epoll_ctl` 注册失败由 `Channel::registered()` 检测并关闭连接。

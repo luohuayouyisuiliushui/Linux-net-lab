@@ -24,7 +24,7 @@ public:
     };
     static constexpr uint8_t  PROTO_VERSION = 1;
     static constexpr uint8_t  TYPE_ECHO     = 1;
-    static constexpr uint16_t MAX_BODY_LEN  = DSH_MAX_BODY_LEN;   // 编译期可调，见 config.hpp
+    static constexpr uint16_t MAX_BODY_LEN  = NET_MAX_BODY_LEN;   // 编译期可调，见 config.hpp
     static constexpr size_t   HEADER_SIZE   = 8;
     static_assert(HEADER_SIZE == 8, "头部固定 8 字节");
 

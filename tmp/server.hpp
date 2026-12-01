@@ -30,12 +30,12 @@ private:
     std::atomic<size_t> next_worker_{0};
     // 预留 fd：EMFILE 时先关掉它腾出描述符，accept 后再关连接并重新打开
     int idle_fd_ = -1;
-    size_t backlog_ = dsh::kDefaultBacklog;
+    size_t backlog_ = net::kDefaultBacklog;
 
 public:
     explicit EpollServer(uint16_t port,
-                         size_t worker_count = dsh::kDefaultWorkerCount,
-                         size_t backlog = dsh::kDefaultBacklog);
+                         size_t worker_count = net::kDefaultWorkerCount,
+                         size_t backlog = net::kDefaultBacklog);
     ~EpollServer();
     EpollServer(const EpollServer&) = delete;
     EpollServer& operator=(const EpollServer&) = delete;

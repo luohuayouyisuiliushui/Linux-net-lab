@@ -116,9 +116,9 @@ void EpollServer::handle_new_connection() {
         w->loop->run_in_loop([this, w, conn_fd]() {
             auto conn = make_shared<Connection>(w->loop.get(), UniqueFd{conn_fd},
                 [this, w](int fd, const FrameCodec::ParsedMessage& msg) {
-                    // 逐包日志由编译期开关 DSH_LOG_PER_PACKET 控制（见 config.hpp）：
+                    // 逐包日志由编译期开关 NET_LOG_PER_PACKET 控制（见 config.hpp）：
                     // 高并发下同步 stdout 会拖慢整个事件循环
-                    if(DSH_LOG_PER_PACKET)
+                    if(NET_LOG_PER_PACKET)
                         cout << "[Server 收包] worker FD=" << fd << " Payload=" << msg.payload << endl;
                     auto it = w->connections.find(fd);
                     if(it != w->connections.end()) it->second->echo_message(msg);

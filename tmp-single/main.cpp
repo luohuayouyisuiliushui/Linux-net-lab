@@ -12,13 +12,13 @@ static EpollServer* g_server = nullptr;
 static void on_signal(int) { if(g_server) g_server->stop(); }
 
 static void print_defaults() {
-    std::cout << "  默认值: port=" << dsh::kDefaultPort
-              << " backlog=" << dsh::kDefaultBacklog
-              << " max_body=" << DSH_MAX_BODY_LEN
-              << " events_max=" << DSH_EVENTS_MAX
-              << " read_buf=" << DSH_READ_BUF_SIZE
-              << " buffer_init=" << DSH_BUFFER_INIT_SIZE
-              << " log_per_packet=" << DSH_LOG_PER_PACKET << std::endl;
+    std::cout << "  默认值: port=" << net::kDefaultPort
+              << " backlog=" << net::kDefaultBacklog
+              << " max_body=" << NET_MAX_BODY_LEN
+              << " events_max=" << NET_EVENTS_MAX
+              << " read_buf=" << NET_READ_BUF_SIZE
+              << " buffer_init=" << NET_BUFFER_INIT_SIZE
+              << " log_per_packet=" << NET_LOG_PER_PACKET << std::endl;
 }
 
 int main(int argc, char* argv[]) {
@@ -26,9 +26,9 @@ int main(int argc, char* argv[]) {
         for(int i = 1; i < argc; ++i) {
             if(std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0) {
                 std::cout << "usage: " << argv[0] << " [port] [backlog]\n"
-                          << "  port     监听端口 1-65535（默认 " << dsh::kDefaultPort << "）\n"
-                          << "  backlog  listen 队列长度（默认 " << dsh::kDefaultBacklog << "）\n"
-                          << "编译期参数用 -D 覆盖，如 -DDSH_MAX_BODY_LEN=4096\n";
+                          << "  port     监听端口 1-65535（默认 " << net::kDefaultPort << "）\n"
+                          << "  backlog  listen 队列长度（默认 " << net::kDefaultBacklog << "）\n"
+                          << "编译期参数用 -D 覆盖，如 -DNET_MAX_BODY_LEN=4096\n";
                 print_defaults();
                 return 0;
             }
@@ -46,8 +46,8 @@ int main(int argc, char* argv[]) {
             return v;
         };
 
-        long port_val = parse_arg(1, 1, 65535, dsh::kDefaultPort, "port");
-        long backlog  = parse_arg(2, 1, 65535, static_cast<long>(dsh::kDefaultBacklog), "backlog");
+        long port_val = parse_arg(1, 1, 65535, net::kDefaultPort, "port");
+        long backlog  = parse_arg(2, 1, 65535, static_cast<long>(net::kDefaultBacklog), "backlog");
 
         uint16_t port = static_cast<uint16_t>(port_val);
         std::cout << "[Main] 正在启动单线程 EpollServer，监听端口 " << port

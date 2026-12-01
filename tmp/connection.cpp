@@ -75,7 +75,7 @@ void Connection::flush_send_buf() {
 
 void Connection::handle_read() {
     auto guard = shared_from_this();
-    char buf[DSH_READ_BUF_SIZE];
+    char buf[NET_READ_BUF_SIZE];
     while(!closed_) {
         ssize_t n = recv(fd_.get(), buf, sizeof(buf), 0);
         if(n < 0) {

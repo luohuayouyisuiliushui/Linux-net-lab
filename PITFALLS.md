@@ -392,7 +392,7 @@ warning: leak of '__alloc.std::__new_allocator<...>::allocate(__n, 0)'
 
 **根因**：`std::cout` 默认与 C stdio 同步、带锁、可能阻塞，在热路径上是灾难。
 
-**修法**：加编译期开关 `DSH_LOG_PER_PACKET`（`config.hpp`，默认 0），逐包日志默认关闭。
+**修法**：加编译期开关 `NET_LOG_PER_PACKET`（`config.hpp`，默认 0），逐包日志默认关闭。
 
 **证据**（同一台机器、同一份客户端）：
 
@@ -413,20 +413,20 @@ warning: leak of '__alloc.std::__new_allocator<...>::allocate(__n, 0)'
 
 | 参数 | 宏 | 默认 | 运行期 |
 |---|---|---|---|
-| 单帧 body 上限 | `DSH_MAX_BODY_LEN` | 1024 | — |
-| listen backlog | `DSH_BACKLOG` | 128 | 第 3 个参数 |
-| epoll 事件数组 | `DSH_EVENTS_MAX` | 64 | — |
-| recv 缓冲 | `DSH_READ_BUF_SIZE` | 4096 | — |
-| Buffer 初始容量 | `DSH_BUFFER_INIT_SIZE` | 1024 | — |
-| worker 线程数 | `DSH_WORKER_COUNT` | 4 | 第 2 个参数 |
-| 逐包日志 | `DSH_LOG_PER_PACKET` | 0 | — |
+| 单帧 body 上限 | `NET_MAX_BODY_LEN` | 1024 | — |
+| listen backlog | `NET_BACKLOG` | 128 | 第 3 个参数 |
+| epoll 事件数组 | `NET_EVENTS_MAX` | 64 | — |
+| recv 缓冲 | `NET_READ_BUF_SIZE` | 4096 | — |
+| Buffer 初始容量 | `NET_BUFFER_INIT_SIZE` | 1024 | — |
+| worker 线程数 | `NET_WORKER_COUNT` | 4 | 第 2 个参数 |
+| 逐包日志 | `NET_LOG_PER_PACKET` | 0 | — |
 
 加了 `static_assert` 校验范围（如 `MAX_BODY_LEN` 必须落在 `1..65535`，因为帧头 `length` 是 `uint16_t`）。
 
 **证据**：
 
 ```
--DDSH_WORKER_COUNT=7 -DDSH_BACKLOG=333 -DDSH_MAX_BODY_LEN=4096 ...
+-DNET_WORKER_COUNT=7 -DNET_BACKLOG=333 -DNET_MAX_BODY_LEN=4096 ...
 --help 输出: workers=7 backlog=333 max_body=4096 ...
 2048B payload: seq=123 len=2048 match=True   # 默认上限会拒绝，覆盖后通过
 ```

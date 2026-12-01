@@ -10,14 +10,14 @@
 
 // 打印内置默认值（编译期宏可覆盖，见 config.hpp）
 static void print_defaults() {
-    std::cout << "  默认值: port=" << dsh::kDefaultPort
-              << " workers=" << dsh::kDefaultWorkerCount
-              << " backlog=" << dsh::kDefaultBacklog
-              << " max_body=" << DSH_MAX_BODY_LEN
-              << " events_max=" << DSH_EVENTS_MAX
-              << " read_buf=" << DSH_READ_BUF_SIZE
-              << " buffer_init=" << DSH_BUFFER_INIT_SIZE
-              << " log_per_packet=" << DSH_LOG_PER_PACKET << std::endl;
+    std::cout << "  默认值: port=" << net::kDefaultPort
+              << " workers=" << net::kDefaultWorkerCount
+              << " backlog=" << net::kDefaultBacklog
+              << " max_body=" << NET_MAX_BODY_LEN
+              << " events_max=" << NET_EVENTS_MAX
+              << " read_buf=" << NET_READ_BUF_SIZE
+              << " buffer_init=" << NET_BUFFER_INIT_SIZE
+              << " log_per_packet=" << NET_LOG_PER_PACKET << std::endl;
 }
 
 // 优雅停机：主线程先阻塞 SIGINT/SIGTERM，用一个专用线程 sigwait 同步等待，
@@ -28,10 +28,10 @@ int main(int argc, char* argv[]) {
             if(std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0) {
                 std::cout << "usage: " << argv[0]
                           << " [port] [worker_count] [backlog]\n"
-                          << "  port          监听端口 1-65535（默认 " << dsh::kDefaultPort << "）\n"
-                          << "  worker_count  事件循环线程数（默认 " << dsh::kDefaultWorkerCount << "）\n"
-                          << "  backlog       listen 队列长度（默认 " << dsh::kDefaultBacklog << "）\n"
-                          << "编译期参数用 -D 覆盖，如 -DDSH_MAX_BODY_LEN=4096 -DDSH_WORKER_COUNT=8\n";
+                          << "  port          监听端口 1-65535（默认 " << net::kDefaultPort << "）\n"
+                          << "  worker_count  事件循环线程数（默认 " << net::kDefaultWorkerCount << "）\n"
+                          << "  backlog       listen 队列长度（默认 " << net::kDefaultBacklog << "）\n"
+                          << "编译期参数用 -D 覆盖，如 -DNET_MAX_BODY_LEN=4096 -DNET_WORKER_COUNT=8\n";
                 print_defaults();
                 return 0;
             }
@@ -50,9 +50,9 @@ int main(int argc, char* argv[]) {
             return v;
         };
 
-        long port_val = parse_arg(1, 1, 65535, dsh::kDefaultPort, "port");
-        long workers  = parse_arg(2, 1, 256, static_cast<long>(dsh::kDefaultWorkerCount), "worker_count");
-        long backlog  = parse_arg(3, 1, 65535, static_cast<long>(dsh::kDefaultBacklog), "backlog");
+        long port_val = parse_arg(1, 1, 65535, net::kDefaultPort, "port");
+        long workers  = parse_arg(2, 1, 256, static_cast<long>(net::kDefaultWorkerCount), "worker_count");
+        long backlog  = parse_arg(3, 1, 65535, static_cast<long>(net::kDefaultBacklog), "backlog");
 
         // 阻塞信号：必须在创建其它线程之前，让所有线程继承该掩码
         sigset_t mask;

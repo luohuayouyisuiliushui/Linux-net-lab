@@ -16,10 +16,10 @@ private:
     std::unordered_map<int, std::shared_ptr<Connection>> connections_;
     std::unique_ptr<Channel> accept_channel_;
     int idle_fd_ = -1;   // EMFILE 时预留的 fd
-    size_t backlog_ = dsh::kDefaultBacklog;
+    size_t backlog_ = net::kDefaultBacklog;
 
 public:
-    explicit EpollServer(uint16_t port, size_t backlog = dsh::kDefaultBacklog);
+    explicit EpollServer(uint16_t port, size_t backlog = net::kDefaultBacklog);
     ~EpollServer();
     EpollServer(const EpollServer&) = delete;
     EpollServer& operator=(const EpollServer&) = delete;

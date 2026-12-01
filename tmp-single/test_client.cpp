@@ -327,7 +327,7 @@ static int run_edge(const std::string& host, uint16_t port) {
             ::send(fd, pkt.data(), pkt.size(), 0);
             ::shutdown(fd, SHUT_WR);
             std::string got;
-            char buf[DSH_READ_BUF_SIZE];
+            char buf[NET_READ_BUF_SIZE];
             ssize_t n;
             while((n = ::recv(fd, buf, sizeof(buf), 0)) > 0) got.append(buf, static_cast<size_t>(n));
             bool ok = (got == pkt);

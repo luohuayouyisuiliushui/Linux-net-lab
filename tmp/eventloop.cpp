@@ -62,9 +62,9 @@ void EventLoop::process_tasks() {
 }
 
 void EventLoop::loop() {
-    struct epoll_event events[DSH_EVENTS_MAX];
+    struct epoll_event events[NET_EVENTS_MAX];
     while(!stopping_.load()) {
-        int n = epoll_wait(epoll_fd_.get(), events, DSH_EVENTS_MAX, -1);
+        int n = epoll_wait(epoll_fd_.get(), events, NET_EVENTS_MAX, -1);
         if(n < 0) {
             if(errno == EINTR) continue;
             perror("epoll_wait failed");

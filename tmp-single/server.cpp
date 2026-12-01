@@ -82,7 +82,7 @@ void EpollServer::handle_new_connection() {
         }
         auto conn = make_shared<Connection>(&main_loop_, UniqueFd{conn_fd},
             [this](int fd, const FrameCodec::ParsedMessage& msg) {
-                if(DSH_LOG_PER_PACKET)  // 逐包日志开关见 config.hpp
+                if(NET_LOG_PER_PACKET)  // 逐包日志开关见 config.hpp
                     cout << "[Server 收包] FD=" << fd << " Payload=" << msg.payload << endl;
                 if(this->connections_.find(fd) != this->connections_.end())
                     this->connections_[fd]->echo_message(msg);

@@ -39,11 +39,40 @@ static_assert(NET_READ_BUF_SIZE >= 64, "NET_READ_BUF_SIZE 过小会显著降低�
 #define NET_BUFFER_INIT_SIZE 1024
 #endif
 
-// ---- worker 线程数默认值（可被命令行参数覆盖）----
 // ---- 是否逐包打印收包日志：高并发下同步 stdout 会拖慢事件循环，默认关闭 ----
 #ifndef NET_LOG_PER_PACKET
 #define NET_LOG_PER_PACKET 0
 #endif
+
+// ============================================================================
+// 过载保护
+// ============================================================================
+
+// ---- 单连接发送缓冲区高水位（字节）----
+// 对端只发不收时，send_buf_ 会持续增长。超过此值判定为慢客户端并断开，
+// 避免一个连接把服务端内存吃光。0 表示关闭该保护。
+#ifndef NET_SEND_HIGH_WATER
+#define NET_SEND_HIGH_WATER (1024 * 1024)
+#endif
+static_assert(NET_SEND_HIGH_WATER >= 0, "NET_SEND_HIGH_WATER 不能为负");
+
+// ---- 同时在线连接数上限：超过后拒绝新连接。0 表示不限制 ----
+#ifndef NET_MAX_CONNECTIONS
+#define NET_MAX_CONNECTIONS 10000
+#endif
+static_assert(NET_MAX_CONNECTIONS >= 0, "NET_MAX_CONNECTIONS 不能为负");
+
+// ---- 空闲连接超时（秒）：超过此时长无任何读写的连接会被关闭。0 表示不启用 ----
+#ifndef NET_IDLE_TIMEOUT_SEC
+#define NET_IDLE_TIMEOUT_SEC 300
+#endif
+static_assert(NET_IDLE_TIMEOUT_SEC >= 0, "NET_IDLE_TIMEOUT_SEC 不能为负");
+
+// ---- 定时扫描周期（秒）：多久检查一次空闲连接 ----
+#ifndef NET_TIMER_TICK_SEC
+#define NET_TIMER_TICK_SEC 10
+#endif
+static_assert(NET_TIMER_TICK_SEC > 0, "NET_TIMER_TICK_SEC 必须大于 0");
 
 namespace net {
 // 版本号：main.cpp 的 -v/--version 从此读取，避免多处硬编码
@@ -52,4 +81,8 @@ inline constexpr const char* kVersion = "1.0.0";
 // 运行期可调参数的默认值（命令行未指定时使用）
 inline constexpr uint16_t kDefaultPort       = 2222;
 inline constexpr size_t   kDefaultBacklog    = NET_BACKLOG;
+inline constexpr size_t   kSendHighWater     = NET_SEND_HIGH_WATER;
+inline constexpr size_t   kMaxConnections    = NET_MAX_CONNECTIONS;
+inline constexpr int      kIdleTimeoutSec    = NET_IDLE_TIMEOUT_SEC;
+inline constexpr int      kTimerTickSec      = NET_TIMER_TICK_SEC;
 }

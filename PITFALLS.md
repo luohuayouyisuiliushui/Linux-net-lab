@@ -44,6 +44,7 @@
 | 20 | 测试 | 对照实验没造出目标条件，两边都"通过" | 已规避 |
 | 21 | 环境 | WSL 中后台进程随父 shell 退出 | 已规避 |
 | 22 | 工程 | 参考实现的搬移逻辑依赖隐含前提 | 已修 |
+| 23 | 安全 | 发送缓冲无上限，慢客户端可吃光内存 | 已修 |
 
 ---
 
@@ -533,6 +534,38 @@ write_index_ = readable;
 **证据**：全量压测（含 2000 帧 pipeline、变长 payload）无数据错位；`pipeline 2000/2000` 逐帧校验通过。单元测试 `buffer: 尾部不足时搬移，数据顺序不能乱` 覆盖该路径。
 
 ---
+
+---
+
+## 23. 发送缓冲无上限，慢客户端可吃光内存
+
+**现象**：服务端能稳定跑压测，但只要有一个客户端"只发不收"，`send_buf_` 就会一直增长。
+压测客户端都是收得快的，所以这个问题在功能测试里完全看不出来。
+
+**发现方式**：审查 `echo_message` 时注意到 `send_buf_.append()` 之后没有任何大小判断，
+再看 `Buffer::make_space`，尾部不够时直接 `buffer_.resize(write_index_ + len)`，
+也没有上限。也就是说一个连接能吃掉多少内存只取决于客户端发多少。
+
+**根因**：`recv_buf_` 被 `MAX_BODY_LEN` 隐式限制了（合法帧最多攒到上限就凑齐），
+但 `send_buf_` 的增速取决于对端读取速度，协议层管不到。经典的 slow-read 攻击面。
+
+**修法**：`Connection::send_frame` 在 append 前检查高水位：
+
+```cpp
+if(NET_SEND_HIGH_WATER > 0 &&
+   send_buf_.readable_bytes() + packet.size() > static_cast<size_t>(NET_SEND_HIGH_WATER)) {
+    cerr << "[Connection] 发送缓冲超过高水位，断开慢客户端 FD=" << fd_.get() << endl;
+    handle_close();
+    return;
+}
+```
+
+配套加了连接数上限与空闲连接超时，见 README 的"过载保护"一节。
+
+**证据**：`make NET_SEND_HIGH_WATER=8192` 编译，客户端用 `SO_RCVBUF=2048` 只发不收，
+服务端在第 4403 帧时判定超限并断开，日志出现"超过高水位"。
+把阈值设成 0 时同样代码不再触发，说明是这条判断起的作用。
+
 
 ## 附：尚未修复的已知隐患
 

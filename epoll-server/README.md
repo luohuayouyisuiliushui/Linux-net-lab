@@ -10,6 +10,9 @@
 - **RAII 生命周期**：`UniqueFd` 管 fd，`shared_ptr` + `enable_shared_from_this` 管连接，`weak_ptr` 钉住回调期间的对象
 - **双游标缓冲区**：`read_index_`/`write_index_` 只前进，避免 `erase(0,n)` 的 O(N) 搬移
 - **优雅停机**：`SIGINT`/`SIGTERM` 触发有序退出，不丢未发出的回显
+- **过载保护**：发送缓冲高水位断开慢客户端、连接数上限、空闲连接超时回收
+- **业务可替换**：Server 只做网络接入，收到帧后交给注入的 handler；
+  换 echo / 广播 / 别的协议只需换 handler，不动网络层
 - **参数可调**：编译期 `-D` 宏 + 运行期命令行
 
 ## 目录结构
@@ -26,6 +29,7 @@
 │   ├── channel.hpp         fd + 事件掩码 + 回调的适配层
 │   ├── eventloop.hpp       epoll 循环 + eventfd 唤醒
 │   ├── connection.hpp      单条连接的读写/关闭状态机
+│   ├── handlers.hpp        业务处理器（EchoHandler），Server 通过它解耦业务
 │   └── server.hpp          accept 与连接表
 ├── src/                  实现
 │   ├── channel.cpp
@@ -120,6 +124,58 @@ make NET_MAX_BODY_LEN=4096
 | `NET_READ_BUF_SIZE` | 单次 `recv` 的栈缓冲大小 | 4096 |
 | `NET_BUFFER_INIT_SIZE` | 每连接收发缓冲初始容量 | 1024 |
 | `NET_LOG_PER_PACKET` | 是否逐包打印 | 0 |
+| `NET_SEND_HIGH_WATER` | 单连接发送缓冲上限（字节），超过断开慢客户端；0 关闭 | 1048576 |
+| `NET_MAX_CONNECTIONS` | 同时在线连接数上限；0 不限制 | 10000 |
+| `NET_IDLE_TIMEOUT_SEC` | 空闲连接超时（秒）；0 不启用 | 300 |
+| `NET_TIMER_TICK_SEC` | 空闲扫描周期（秒） | 10 |
+
+## 业务接入
+
+`EpollServer` 只负责 accept、fd 管理、连接生命周期与过载保护，不知道任何业务语义。
+收到完整一帧后调用注入的 `BusinessHandler`：
+
+```cpp
+// include/server.hpp
+using BusinessHandler = function<void(Connection&, const FrameCodec::ParsedMessage&)>;
+```
+
+`main.cpp` 里注入具体实现：
+
+```cpp
+EpollServer server(port, EchoHandler{}, backlog);
+```
+
+`EchoHandler` 在 `include/handlers.hpp`，只有一行：
+
+```cpp
+void operator()(Connection& conn, const FrameCodec::ParsedMessage& msg) const {
+    conn.send_frame(msg.hdr, msg.payload);
+}
+```
+
+换成广播、别的协议或 mock，都只改这一个 handler，`server.cpp` 不用动。
+
+## 过载保护
+
+三个机制，都由 `config.hpp` 的编译期参数控制，设为 0 可关闭：
+
+| 机制 | 默认 | 触发后行为 |
+|---|---|---|
+| 发送缓冲高水位 | 1 MiB | 对端只发不收导致积压超限时，判为慢客户端并断开 |
+| 连接数上限 | 10000 | 超限时直接 `close` 新连接，不进入连接表 |
+| 空闲连接超时 | 300 秒 | 由 `timerfd` 周期扫描，超时连接待发送缓冲排空后关闭 |
+
+`timerfd` 周期为 `NET_TIMER_TICK_SEC`（默认 10 秒）。选它而不是时间轮，是因为
+扫描一万条连接只需几十微秒，而时间轮的槽位维护与级联在连接数不到十万级时
+没有收益。
+
+验证方式（用较小的阈值便于复现）：
+
+```sh
+make NET_SEND_HIGH_WATER=8192 NET_IDLE_TIMEOUT_SEC=0     # 慢客户端
+make NET_IDLE_TIMEOUT_SEC=2 NET_TIMER_TICK_SEC=1          # 空闲超时
+make NET_MAX_CONNECTIONS=3                                # 连接数上限
+```
 
 ## 协议
 

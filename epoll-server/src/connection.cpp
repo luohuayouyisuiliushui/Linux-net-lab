@@ -32,18 +32,47 @@ void Connection::connect_established() {
     }
 }
 
-void Connection::echo_message(const FrameCodec::ParsedMessage& msg) {
+void Connection::send_frame(const FrameCodec::Header& hdr, const string& payload) {
     if(closed_) return;
     auto guard = shared_from_this();
-    // hdr 已解析为主机序的字段，逐字段序列化回网络序，seq/type 原样带出
-    string packet = FrameCodec::serialize_header(msg.hdr);
-    packet.append(msg.payload);
-    bool was_empty = send_buf_.empty();
-    send_buf_.append(packet);
-    if(was_empty) {
-        flush_send_buf();
+    // hdr 已解析为主机序的字段，逐字段序列化回网络序
+    string packet = FrameCodec::serialize_header(hdr);
+    packet.append(payload);
+
+    // 高水位：对端只发不收时 send_buf_ 会一直涨，超过阈值判定为慢客户端，
+    // 直接断开，避免单连接耗尽服务端内存。
+    if(NET_SEND_HIGH_WATER > 0 &&
+       send_buf_.readable_bytes() + packet.size() > static_cast<size_t>(NET_SEND_HIGH_WATER)) {
+        cerr << "[Connection] 发送缓冲超过高水位 " << NET_SEND_HIGH_WATER
+             << " 字节，断开慢客户端 FD=" << fd_.get() << endl;
+        handle_close();
         return;
     }
+
+    bool was_empty = send_buf_.empty();
+    send_buf_.append(packet);
+    if(was_empty)
+        flush_send_buf();
+}
+
+void Connection::echo_message(const FrameCodec::ParsedMessage& msg) {
+    send_frame(msg.hdr, msg.payload);
+}
+
+long Connection::idle_seconds() const {
+    auto now = chrono::steady_clock::now();
+    return chrono::duration_cast<chrono::seconds>(now - last_active_).count();
+}
+
+void Connection::graceful_close() {
+    if(closed_) return;
+    // 还有数据没发完就先标记，等 EPOLLOUT 排空后再真正关闭
+    if(!send_buf_.empty()) {
+        close_after_flush_ = true;
+        if(!channel_->is_writing()) channel_->enable_writing();
+        return;
+    }
+    handle_close();
 }
 
 void Connection::flush_send_buf() {
@@ -107,6 +136,7 @@ void Connection::handle_read() {
             handle_close();
             break;
         } else {
+            touch();   // 有数据到达即视为活跃，重置空闲计时
             recv_buf_.append(buf, static_cast<size_t>(n));
             while(!closed_) {
                 // Codec 只解析不消费；Connection 负责挪动缓冲区游标

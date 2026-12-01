@@ -25,11 +25,11 @@ public:
     EpollServer(const EpollServer&) = delete;
     EpollServer& operator=(const EpollServer&) = delete;
 
-    int set_nonblocking(int fd);
     void run();
     void stop();
 
 private:
+    int set_nonblocking(int fd);
     void handle_new_connection();
     void remove_connection(int fd);
 };

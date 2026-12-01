@@ -1,4 +1,5 @@
 #include "server.hpp"
+#include <iostream>
 #include <stdexcept>
 #include <cstring>
 #include <cstdio>

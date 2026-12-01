@@ -41,11 +41,11 @@ public:
     EpollServer(const EpollServer&) = delete;
     EpollServer& operator=(const EpollServer&) = delete;
 
-    int set_nonblocking(int fd);
     void run();
     void stop();
 
 private:
+    int set_nonblocking(int fd);
     void join_workers();
     void handle_new_connection();
     void close_connection_in_worker(Worker& worker, int fd);

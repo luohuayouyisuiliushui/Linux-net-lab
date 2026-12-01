@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <arpa/inet.h>
 #include <optional>
-#include <iostream>
 using namespace std;
 // 与 C 版 proto.h / proto.c 对齐：8 字节定长头，length 是 **body 长度**（不是整帧长度）。
 // 偏移：0 protocol(1B) | 1 type(1B) | 2 length(2B, htons) | 4 seq_id(4B, htonl)
@@ -25,10 +24,7 @@ public:
     static constexpr uint8_t  PROTO_VERSION = 1;
     static constexpr uint8_t  TYPE_ECHO     = 1;
     static constexpr uint16_t MAX_BODY_LEN  = NET_MAX_BODY_LEN;   // 编译期可调，见 config.hpp
-    static constexpr size_t   HEADER_SIZE   = 8;
-    static_assert(HEADER_SIZE == 8, "头部固定 8 字节");
-
-    static size_t get_header_size() { return HEADER_SIZE; }
+    static constexpr size_t   HEADER_SIZE   = 8;   // protocol(1) + type(1) + length(2) + seq(4)
 
     // 把 Header 序列化成 8 字节网络序（echo 原样回显时用）
     static string serialize_header(const Header& hdr) {
@@ -43,10 +39,10 @@ public:
     }
 
 private:
-    mutable bool bad_frame_ = false;   // 头部非法：置位后整条连接应断开
+    bool bad_frame_ = false;   // 头部非法：置位后整条连接应断开
 
     // 从 data[0..len) 逐字段解析头（不依赖结构体内存布局）；不足返回 nullopt；非法置 bad_frame_
-    optional<Header> parse_header(const char* data, size_t len) const {
+    optional<Header> parse_header(const char* data, size_t len) {
         if(len < HEADER_SIZE)
             return nullopt;
         Header hdr;
@@ -72,7 +68,7 @@ public:
 
     // 纯解析：若 data 中含完整帧则返回消息（含 payload 副本），但不消费任何字节。
     // 调用方解析成功后必须用 retrieve(HEADER_SIZE + payload.size()) 自行消费。
-    optional<ParsedMessage> parse_frame(const char* data, size_t len) const {
+    optional<ParsedMessage> parse_frame(const char* data, size_t len) {
         if(bad_frame_) return nullopt;
         auto hdr = parse_header(data, len);
         if(!hdr.has_value()) return nullopt;

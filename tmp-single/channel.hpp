@@ -1,5 +1,4 @@
 #pragma once 
-#include <iostream>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -37,7 +36,6 @@ public:
     void set_close_callback(CloseCallback cb) { close_cb_ = move(cb); }
     void set_error_callback(ErrorCallback cb) { error_cb_ = move(cb); }
     bool is_writing() const { return events_ & EPOLLOUT;}
-    bool is_reading() const { return events_ & EPOLLIN;}
     bool is_none_event() const { return events_ == 0;}
     void enable_reading();
     void enable_writing();

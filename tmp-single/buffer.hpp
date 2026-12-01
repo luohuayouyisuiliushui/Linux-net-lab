@@ -15,7 +15,6 @@ public:
         : buffer_(initial_size), read_index_(0), write_index_(0) {}
 
     size_t readable_bytes() const { return write_index_ - read_index_; }
-    size_t writable_bytes() const { return buffer_.size() - write_index_; }
     bool empty() const { return readable_bytes() == 0; }
 
     // 指向还未被消费的数据起始位置
@@ -29,7 +28,6 @@ public:
             retrieve_all();
         }
     }
-    void retrieve_all() { read_index_ = 0; write_index_ = 0; }
 
     void append(const char* data, size_t len) {
         ensure_writable(len);
@@ -39,6 +37,9 @@ public:
     void append(const string& str) { append(str.data(), str.size()); }
 
 private:
+    size_t writable_bytes() const { return buffer_.size() - write_index_; }
+    void retrieve_all() { read_index_ = 0; write_index_ = 0; }
+
     char* begin_write() { return buffer_.data() + write_index_; }
     char* begin() { return buffer_.data(); }
 

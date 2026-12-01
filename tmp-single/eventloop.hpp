@@ -29,7 +29,6 @@ public:
     void run_in_loop(Task task);
     // 线程安全：置停止标志并唤醒
     void quit();
-    bool is_stopped() const { return stopping_.load(); }
 
 private:
     void handle_wakeup();

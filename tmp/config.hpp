@@ -56,5 +56,4 @@ namespace net {
 inline constexpr uint16_t kDefaultPort       = 2222;
 inline constexpr size_t   kDefaultBacklog    = NET_BACKLOG;
 inline constexpr size_t   kDefaultWorkerCount = NET_WORKER_COUNT;
-inline constexpr size_t   kBufferInitSize    = NET_BUFFER_INIT_SIZE;
 }

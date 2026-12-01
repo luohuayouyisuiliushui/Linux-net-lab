@@ -25,8 +25,9 @@ public:
     void update_channel(Channel* channel);
     void remove_channel(Channel* channel);
 
-    // 线程安全：把任务排进本 loop 的任务队列并唤醒
-    void run_in_loop(Task task);
+    // 线程安全：把任务排进本 loop 的任务队列并唤醒。
+    // 返回 false 表示 loop 已停止、任务不会被任何线程执行，调用方需自行回收资源。
+    bool run_in_loop(Task task);
     // 线程安全：置停止标志并唤醒
     void quit();
 

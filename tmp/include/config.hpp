@@ -52,6 +52,9 @@ static_assert(NET_WORKER_COUNT >= 1 && NET_WORKER_COUNT <= 256,
 #endif
 
 namespace net {
+// 版本号：main.cpp 的 -v/--version 从此读取，避免多处硬编码
+inline constexpr const char* kVersion = "1.0.0";
+
 // 运行期可调参数的默认值（命令行未指定时使用）
 inline constexpr uint16_t kDefaultPort       = 2222;
 inline constexpr size_t   kDefaultBacklog    = NET_BACKLOG;

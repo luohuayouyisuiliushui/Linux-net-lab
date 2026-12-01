@@ -34,10 +34,9 @@
 │   ├── server.cpp
 │   └── main.cpp            唯一入口：命令行解析 + 信号处理
 ├── test/                 测试
+│   ├── unit_test.cpp       单元测试（Buffer / FrameCodec，无需服务端）
 │   ├── test_client.cpp     C++ 客户端（seq / pipeline / concurrent / edge）
-│   ├── test_client.py      单连接顺序压测
-│   ├── stress_client.py    三模式压测（seq / pipeline / concurrent）
-│   ├── _edge_test.py       边界行为用例
+│   ├── test_client.py      Python 客户端（同四模式，逐字段校验）
 │   └── run_tests.sh        end-to-end 测试脚本
 ├── logs/                 运行日志（不入库）
 └── build/                构建产物（不入库）
@@ -51,6 +50,7 @@
 make            # 编译服务端与测试客户端到 build/
 make server     # 只编服务端 -> build/epoll_server
 make client     # 只编测试客户端 -> build/test_client
+make unit       # 单元测试（Buffer / FrameCodec，不需要服务端）
 make asan       # ASan+UBSan 版本 -> build-asan/
 make clean      # 清理 build/ 与 build-asan/
 make help       # 显示可调参数当前值
@@ -85,18 +85,21 @@ make run ARGS="-p 2222 -w 4"
 ## 测试
 
 ```sh
-make test
+make test      # 单元测试 + 端到端全量
+make unit      # 只跑单元测试（毫秒级，不需要服务端）
 ```
 
-会启动服务端、等待端口就绪、依次跑 C++ 四种模式与 Python 三套用例，最后检查日志中是否有 sanitizer 报错。
+`make unit` 覆盖 `Buffer` 的游标推进、搬移、扩容、长循环，以及 `FrameCodec` 的字节序、半包、非法 protocol/type/length、粘性失败、多帧连续解析，共 2000+ 断言。
+
+`make test` 先跑单元测试，再启动服务端、等待端口就绪、依次跑 C++ 四种模式与 Python 三套用例，最后检查日志中是否有 sanitizer 报错。
 
 单独跑某个用例：
 
 ```sh
 ./build/test_client 127.0.0.1 2222 edge
 ./build/test_client 127.0.0.1 2222 concurrent 300 30 10
-python3 test/_edge_test.py 2222
-python3 test/stress_client.py --port 2222 --mode pipeline --count 1000
+python3 test/test_client.py 127.0.0.1 2222 edge
+python3 test/test_client.py 127.0.0.1 2222 concurrent 20 10 10
 ```
 
 所有客户端都**逐帧校验**回显的 `protocol`/`type`/`seq_id`/`payload`，不只看"收到没收到"。

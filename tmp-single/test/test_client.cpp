@@ -1,6 +1,6 @@
 // C++ 测试客户端：对齐 tmp/test_client.py 与 tmp/stress_client.py 的功能，
 // 并补上 Python 脚本缺失的 seq_id / type 校验（实现 echo 修复后本应原样带回）。
-// 编译：g++ -std=c++17 -O2 -Wall -Wextra -pthread test_client.cpp -o test_client
+// 编译（在 tmp/ 下）：g++ -I. -std=c++17 -O2 -Wall -Wextra -pthread test/test_client.cpp -o test/test_client
 // 用法：./test_client <host> <port> <mode> [count] [conns] [batch]
 //       mode = seq | pipeline | concurrent | edge
 #include <arpa/inet.h>

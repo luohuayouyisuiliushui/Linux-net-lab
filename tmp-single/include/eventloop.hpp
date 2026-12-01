@@ -2,20 +2,16 @@
 #include "config.hpp"
 #include "uniquefd.hpp"
 #include "channel.hpp"
-#include <vector>
 #include <memory>
-#include <functional>
-#include <mutex>
 #include <atomic>
 #include <sys/epoll.h>
 using namespace std;
 
-// 事件循环：持有 epoll_fd，驱动 loop()。
-// 跨线程安全接口：run_in_loop() 投递任务、quit() 停止，二者可从任意线程调用；
-// 其余（update_channel/remove_channel）只允许在本 loop 线程内调用。
+// 单线程事件循环：持有 epoll_fd，驱动 loop()。
+// quit() 用 eventfd 唤醒阻塞中的 epoll_wait，可从信号处理回调里调用。
+// 没有任务队列与互斥锁：所有回调都在本线程执行，不存在跨线程投递。
 class EventLoop {
 public:
-    using Task = function<void()>;
     EventLoop();
     ~EventLoop();
     EventLoop(const EventLoop&) = delete;
@@ -24,21 +20,13 @@ public:
     void loop();
     void update_channel(Channel* channel);
     void remove_channel(Channel* channel);
-
-    // 线程安全：把任务排进本 loop 的任务队列并唤醒
-    void run_in_loop(Task task);
-    // 线程安全：置停止标志并唤醒
     void quit();
 
 private:
     void handle_wakeup();
-    void wakeup();
-    void process_tasks();
 
     UniqueFd epoll_fd_;
-    UniqueFd wakeup_fd_;                       // eventfd：跨线程唤醒
-    unique_ptr<Channel> wakeup_channel_;  // 注册到本 loop 的 epoll
-    mutex mutex_;
-    vector<Task> pending_tasks_;
+    UniqueFd wakeup_fd_;                   // eventfd：唤醒阻塞中的 epoll_wait
+    unique_ptr<Channel> wakeup_channel_;
     atomic<bool> stopping_{false};
 };

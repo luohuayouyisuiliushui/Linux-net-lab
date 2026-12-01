@@ -54,9 +54,11 @@ private:
         memcpy(&net_seq, data + 4, sizeof(net_seq));
         hdr.length = ntohs(net_len);
         hdr.seq_id = ntohl(net_seq);
-        // 只接受已知类型：未知 type 视为非法帧，避免回显语义不明的数据
+        // 只接受已知类型：未知 type 视为非法帧，避免回显语义不明的数据。
+        // 注意用 > 而不是 >=：MAX_BODY_LEN 是"允许的最大 body 长度"，
+        // 写成 >= 会让上限实际少 1 字节（1024 的配置只能收 1023）。
         if(hdr.protocol != PROTO_VERSION || hdr.type != TYPE_ECHO ||
-           hdr.length == 0 || hdr.length >= MAX_BODY_LEN) {
+           hdr.length == 0 || hdr.length > MAX_BODY_LEN) {
             bad_frame_ = true;
             return nullopt;
         }

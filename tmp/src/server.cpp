@@ -97,7 +97,12 @@ void EpollServer::handle_new_connection() {
                 // 关掉预留 fd 腾出描述符，重试一次 accept
                 if(idle_fd_ >= 0) { ::close(idle_fd_); idle_fd_ = -1; }
                 conn_fd = accept(listen_fd_.get(), nullptr, nullptr);
-                if(idle_fd_ < 0) idle_fd_ = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+                if(idle_fd_ < 0) {
+                    idle_fd_ = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+                    if(idle_fd_ < 0)
+                        cerr << "[Server] 警告: 预留 fd 重建失败（" << strerror(errno)
+                             << "），下次 fd 耗尽将无兜底" << endl;
+                }
                 if(conn_fd < 0) { perror("accept (EMFILE retry)"); return; }
                 // 拿到连接，继续往下处理
             } else {
@@ -114,7 +119,7 @@ void EpollServer::handle_new_connection() {
         // 轮询分摊到一个 worker
         Worker* w = workers_[next_worker_.fetch_add(1) % workers_.size()].get();
         // 连接的创建与登记都投递到该 worker 线程执行：连接表只在 worker 线程访问，天然无锁
-        w->loop->run_in_loop([this, w, conn_fd]() {
+        bool queued = w->loop->run_in_loop([this, w, conn_fd]() {
             auto conn = make_shared<Connection>(w->loop.get(), UniqueFd{conn_fd},
                 [this, w](int fd, const FrameCodec::ParsedMessage& msg) {
                     // 逐包日志由编译期开关 NET_LOG_PER_PACKET 控制（见 config.hpp）：
@@ -129,5 +134,10 @@ void EpollServer::handle_new_connection() {
             w->connections[conn_fd] = conn;
             conn->connect_established();
         });
+        if(!queued) {
+            // worker 已停止（正在停机），任务不会被执行：这里必须自己关闭 fd，否则泄漏
+            cerr << "[Server] worker 已停止，丢弃新连接 FD=" << conn_fd << endl;
+            ::close(conn_fd);
+        }
     }
 }

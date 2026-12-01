@@ -30,12 +30,15 @@ void EventLoop::wakeup() {
         perror("eventfd write failed");
 }
 
-void EventLoop::run_in_loop(Task task) {
+bool EventLoop::run_in_loop(Task task) {
+    // 停机后不再收任务：否则任务永远躺在队列里，里面捕获的 fd 无人关闭。
+    if(stopping_.load()) return false;
     {
         lock_guard<mutex> lock(mutex_);
         pending_tasks_.push_back(move(task));
     }
     wakeup();
+    return true;
 }
 
 void EventLoop::quit() {
@@ -84,6 +87,7 @@ void EventLoop::update_channel(Channel* channel) {
     if(channel->events() == 0) {
         if(epoll_ctl(epoll_fd_.get(), EPOLL_CTL_DEL, fd, nullptr) < 0 && errno != ENOENT)
             perror("epoll_ctl DEL failed");
+        channel->set_registered(false);
         return;
     }
     struct epoll_event ev{};
@@ -91,16 +95,23 @@ void EventLoop::update_channel(Channel* channel) {
     ev.data.ptr = channel;
     if(epoll_ctl(epoll_fd_.get(), EPOLL_CTL_MOD, fd, &ev) < 0) {
         if(errno == ENOENT) {
-            if(epoll_ctl(epoll_fd_.get(), EPOLL_CTL_ADD, fd, &ev) < 0)
+            if(epoll_ctl(epoll_fd_.get(), EPOLL_CTL_ADD, fd, &ev) < 0) {
                 perror("epoll_ctl ADD failed");
+                channel->set_registered(false);
+                return;
+            }
         } else {
             perror("epoll_ctl MOD failed");
+            channel->set_registered(false);
+            return;
         }
     }
+    channel->set_registered(true);
 }
 
 void EventLoop::remove_channel(Channel* channel) {
     if(epoll_ctl(epoll_fd_.get(), EPOLL_CTL_DEL, channel->fd(), nullptr) < 0
        && errno != ENOENT && errno != EBADF)
         perror("epoll_ctl DEL failed");
+    channel->set_registered(false);
 }

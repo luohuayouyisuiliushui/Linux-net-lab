@@ -20,7 +20,7 @@ static void usage(const char* prog) {
     printf("编译期参数用 -D 覆盖，如 -DNET_MAX_BODY_LEN=4096\n");
 }
 
-static void version(const char* prog) { printf("%s %s\n", prog, "1.0.0"); }
+static void version(const char* prog) { printf("%s %s\n", prog, net::kVersion); }
 
 // 整串必须被消费完且落在 [lo, hi]；拒绝 "12abc"、"-5"、溢出
 static bool parse_num(const char* text, unsigned long lo, unsigned long hi, unsigned long& out) {

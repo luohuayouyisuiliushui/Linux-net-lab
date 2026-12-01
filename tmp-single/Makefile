@@ -50,9 +50,6 @@ SERVER_BIN  := $(BUILD_DIR)/epoll_server
 CLIENT_SRC := $(TEST_DIR)/test_client.cpp
 CLIENT_BIN := $(BUILD_DIR)/test_client
 
-UNIT_SRC := $(TEST_DIR)/unit_test.cpp
-UNIT_BIN := $(BUILD_DIR)/unit_test
-
 HEADERS := $(wildcard $(INC_DIR)/*.hpp)
 
 .PHONY: all server client unit asan run test clean help
@@ -74,12 +71,9 @@ $(SERVER_BIN): $(SERVER_OBJS)
 $(CLIENT_BIN): $(CLIENT_SRC) $(HEADERS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) $< -o $@ $(LDLIBS)
 
-$(UNIT_BIN): $(UNIT_SRC) $(HEADERS) | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(DEFINES) $(LDFLAGS) $< -o $@ $(LDLIBS)
-
 # 单元测试：纯逻辑，不需要启动服务端、不占端口
-unit: $(UNIT_BIN)
-	@./$(UNIT_BIN)
+unit: $(CLIENT_BIN)
+	@./$(CLIENT_BIN) unit
 
 # ASan+UBSan 构建：独立目录，避免与普通构建混用
 asan:

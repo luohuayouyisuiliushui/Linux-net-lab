@@ -34,8 +34,7 @@
 │   ├── server.cpp
 │   └── main.cpp            唯一入口：命令行解析 + 信号处理
 ├── test/                 测试
-│   ├── unit_test.cpp       单元测试（Buffer / FrameCodec，无需服务端）
-│   ├── test_client.cpp     C++ 客户端（seq / pipeline / concurrent / edge）
+│   ├── test_client.cpp     C++ 客户端（seq / pipeline / concurrent / edge / unit）
 │   ├── test_client.py      Python 客户端（同四模式，逐字段校验）
 │   └── run_tests.sh        end-to-end 测试脚本
 ├── logs/                 运行日志（不入库）
@@ -91,7 +90,11 @@ make unit      # 只跑单元测试（毫秒级，不需要服务端）
 
 `make unit` 覆盖 `Buffer` 的游标推进、搬移、扩容、长循环，以及 `FrameCodec` 的字节序、半包、非法 protocol/type/length、粘性失败、多帧连续解析，共 2000+ 断言。
 
-`make test` 先跑单元测试，再启动服务端、等待端口就绪、依次跑 C++ 四种模式与 Python 三套用例，最后检查日志中是否有 sanitizer 报错。
+`make test` 先跑单元测试（`test_client unit`），再启动服务端、等待端口就绪、
+依次跑 C++ 与 Python 的四种网络模式，最后检查日志中是否有 sanitizer 报错。
+
+单元测试与网络用例在同一个可执行文件里，用模式区分：`test_client unit` 只跑内部断言，
+不需要地址与端口。
 
 单独跑某个用例：
 

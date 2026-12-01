@@ -33,7 +33,7 @@ void EventLoop::wakeup() {
 void EventLoop::run_in_loop(Task task) {
     {
         lock_guard<mutex> lock(mutex_);
-        pending_tasks_.push_back(std::move(task));
+        pending_tasks_.push_back(move(task));
     }
     wakeup();
 }

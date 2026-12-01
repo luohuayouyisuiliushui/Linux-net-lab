@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <csignal>
+using namespace std;
 
 // 单线程版入口。可调参数的默认值集中在 config.hpp，可被命令行参数覆盖。
 static EpollServer* g_server = nullptr;
@@ -12,20 +13,20 @@ static EpollServer* g_server = nullptr;
 static void on_signal(int) { if(g_server) g_server->stop(); }
 
 static void print_defaults() {
-    std::cout << "  默认值: port=" << net::kDefaultPort
+    cout << "  默认值: port=" << net::kDefaultPort
               << " backlog=" << net::kDefaultBacklog
               << " max_body=" << NET_MAX_BODY_LEN
               << " events_max=" << NET_EVENTS_MAX
               << " read_buf=" << NET_READ_BUF_SIZE
               << " buffer_init=" << NET_BUFFER_INIT_SIZE
-              << " log_per_packet=" << NET_LOG_PER_PACKET << std::endl;
+              << " log_per_packet=" << NET_LOG_PER_PACKET << endl;
 }
 
 int main(int argc, char* argv[]) {
     try {
         for(int i = 1; i < argc; ++i) {
-            if(std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0) {
-                std::cout << "usage: " << argv[0] << " [port] [backlog]\n"
+            if(strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+                cout << "usage: " << argv[0] << " [port] [backlog]\n"
                           << "  port     监听端口 1-65535（默认 " << net::kDefaultPort << "）\n"
                           << "  backlog  listen 队列长度（默认 " << net::kDefaultBacklog << "）\n"
                           << "编译期参数用 -D 覆盖，如 -DNET_MAX_BODY_LEN=4096\n";
@@ -37,11 +38,11 @@ int main(int argc, char* argv[]) {
         auto parse_arg = [&](int idx, long lo, long hi, long fallback, const char* name) -> long {
             if(idx >= argc) return fallback;
             char* end = nullptr;
-            long v = std::strtol(argv[idx], &end, 10);
+            long v = strtol(argv[idx], &end, 10);
             if(end == argv[idx] || *end != '\0' || v < lo || v > hi) {
-                std::cerr << "invalid " << name << ": " << argv[idx]
-                          << "（允许范围 " << lo << ".." << hi << "）" << std::endl;
-                std::exit(1);
+                cerr << "invalid " << name << ": " << argv[idx]
+                          << "（允许范围 " << lo << ".." << hi << "）" << endl;
+                exit(1);
             }
             return v;
         };
@@ -50,8 +51,8 @@ int main(int argc, char* argv[]) {
         long backlog  = parse_arg(2, 1, 65535, static_cast<long>(net::kDefaultBacklog), "backlog");
 
         uint16_t port = static_cast<uint16_t>(port_val);
-        std::cout << "[Main] 正在启动单线程 EpollServer，监听端口 " << port
-                  << "，backlog=" << backlog << "..." << std::endl;
+        cout << "[Main] 正在启动单线程 EpollServer，监听端口 " << port
+                  << "，backlog=" << backlog << "..." << endl;
         EpollServer server(port, static_cast<size_t>(backlog));
         g_server = &server;
 
@@ -63,9 +64,9 @@ int main(int argc, char* argv[]) {
         sigaction(SIGTERM, &sa, nullptr);
 
         server.run();
-        std::cout << "[Main] 已退出。" << std::endl;
-    } catch (const std::exception& e) {
-        std::cerr << "[Main] 服务器发生致命错误挂了: " << e.what() << std::endl;
+        cout << "[Main] 已退出。" << endl;
+    } catch (const exception& e) {
+        cerr << "[Main] 服务器发生致命错误挂了: " << e.what() << endl;
         return 1;
     }
     return 0;

@@ -4,8 +4,9 @@
 #include <string>
 #include <algorithm>
 #include <cstddef>
+using namespace std;
 
-// 双游标缓冲区：read_index_ / write_index_ 只前进，避免 std::string::erase(0,n)
+// 双游标缓冲区：read_index_ / write_index_ 只前进，避免 string::erase(0,n)
 // 每次从头删除造成的 O(N) 内存搬移。只有尾部空间不足且头部无法腾出足够空间时
 // 才做一次低频搬移（make_space），多数收发是纯指针推进。
 class Buffer {
@@ -32,10 +33,10 @@ public:
 
     void append(const char* data, size_t len) {
         ensure_writable(len);
-        std::copy(data, data + len, begin_write());
+        copy(data, data + len, begin_write());
         write_index_ += len;
     }
-    void append(const std::string& str) { append(str.data(), str.size()); }
+    void append(const string& str) { append(str.data(), str.size()); }
 
 private:
     char* begin_write() { return buffer_.data() + write_index_; }
@@ -48,7 +49,7 @@ private:
         // 尾部不够时先看"尾部剩余 + 已被读掉的头部"能否容纳；能则把存活数据搬到 0 处
         if(writable_bytes() + read_index_ >= len) {
             size_t readable = readable_bytes();
-            std::copy(begin() + read_index_, begin() + write_index_, begin());
+            copy(begin() + read_index_, begin() + write_index_, begin());
             read_index_ = 0;
             write_index_ = readable;
         } else {
@@ -57,7 +58,7 @@ private:
         }
     }
 
-    std::vector<char> buffer_;
+    vector<char> buffer_;
     size_t read_index_;
     size_t write_index_;
 };

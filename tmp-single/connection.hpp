@@ -7,6 +7,7 @@
 #include <memory>
 #include <functional>
 #include <string>
+using namespace std;
 class Connection : public enable_shared_from_this<Connection> {
 public:
     using CloseCallback = function<void(int)>;

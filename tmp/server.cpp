@@ -48,8 +48,8 @@ EpollServer::EpollServer(uint16_t port, size_t worker_count, size_t backlog) {
         auto w = make_unique<Worker>();
         w->loop = make_unique<EventLoop>();
         EventLoop* loop = w->loop.get();
-        w->thread = std::thread([loop]() { loop->loop(); });
-        workers_.push_back(std::move(w));
+        w->worker_thread = thread([loop]() { loop->loop(); });
+        workers_.push_back(move(w));
     }
 
     // 主线程只跑 accept
@@ -71,7 +71,7 @@ void EpollServer::stop() {
 
 void EpollServer::join_workers() {
     for(auto& w : workers_)
-        if(w->thread.joinable()) w->thread.join();
+        if(w->worker_thread.joinable()) w->worker_thread.join();
 }
 
 void EpollServer::run() {

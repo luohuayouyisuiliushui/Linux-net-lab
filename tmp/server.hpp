@@ -10,6 +10,7 @@
 #include <thread>
 #include <atomic>
 #include <cstdint>
+using namespace std;
 
 // 多线程 one-loop-per-thread：
 //   主线程：main_loop_ 只跑 accept，把新连接滚到某个 worker_loop；
@@ -17,17 +18,17 @@
 class EpollServer {
 private:
     struct Worker {
-        std::unique_ptr<EventLoop> loop;
-        std::thread thread;
+        unique_ptr<EventLoop> loop;
+        thread worker_thread;
         // 只由该 worker 线程访问
-        std::unordered_map<int, std::shared_ptr<Connection>> connections;
+        unordered_map<int, shared_ptr<Connection>> connections;
     };
 
     EventLoop main_loop_;
     UniqueFd listen_fd_;
-    std::unique_ptr<Channel> accept_channel_;
-    std::vector<std::unique_ptr<Worker>> workers_;
-    std::atomic<size_t> next_worker_{0};
+    unique_ptr<Channel> accept_channel_;
+    vector<unique_ptr<Worker>> workers_;
+    atomic<size_t> next_worker_{0};
     // 预留 fd：EMFILE 时先关掉它腾出描述符，accept 后再关连接并重新打开
     int idle_fd_ = -1;
     size_t backlog_ = net::kDefaultBacklog;

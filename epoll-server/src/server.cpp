@@ -80,6 +80,13 @@ void EpollServer::remove_connection(int fd) {
     if(connections_.find(fd) == connections_.end()) return;
     main_loop_.remove_channel(connections_[fd]->get_channel());
     connections_.erase(fd);
+
+    // 懒重建预留 fd：EMFILE 期间腾出的槽位可能到连接释放时才空出来
+    if(idle_fd_ < 0) {
+        idle_fd_ = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if(idle_fd_ < 0)
+            cerr << "[Server] 警告: 预留 fd 重建失败（" << strerror(errno) << "）" << endl;
+    }
 }
 
 void EpollServer::handle_timer() {
@@ -119,21 +126,25 @@ void EpollServer::handle_new_connection() {
             if(errno == EINTR) continue;
             if(errno == EAGAIN || errno == EWOULDBLOCK) return;
             if(errno == EMFILE || errno == ENFILE) {
-                // 关掉预留 fd 腾出描述符，重试一次 accept
+                // 关掉预留 fd 腾出描述符，重试一次 accept。
+                // 重试成功后必须立刻 close(conn_fd)：否则这条连接会占掉刚腾出的槽，
+                // open("/dev/null") 必然再次 EMFILE，预留 fd 就此永久丢失。
+                // 只把内核 accept 队列摘空，不接管这条连接（对端会立刻收到 RST/FIN）。
                 if(idle_fd_ >= 0) { ::close(idle_fd_); idle_fd_ = -1; }
-                conn_fd = accept(listen_fd_.get(), nullptr, nullptr);
-                if(idle_fd_ < 0) {
-                    idle_fd_ = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
-                    if(idle_fd_ < 0)
-                        cerr << "[Server] 警告: 预留 fd 重建失败（" << strerror(errno)
-                             << "），下次 fd 耗尽将无兜底" << endl;
+                int rejected = accept(listen_fd_.get(), nullptr, nullptr);
+                if(rejected >= 0) {
+                    ::close(rejected);
+                } else if(errno != EAGAIN && errno != EWOULDBLOCK) {
+                    perror("accept (EMFILE retry)");
                 }
-                if(conn_fd < 0) { perror("accept (EMFILE retry)"); return; }
-                // 拿到连接，继续往下处理
-            } else {
-                perror("accept");
-                return;
+                idle_fd_ = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+                if(idle_fd_ < 0)
+                    cerr << "[Server] 警告: 预留 fd 重建失败（" << strerror(errno)
+                         << "），后续连接释放时会重试" << endl;
+                return;   // fd 已耗尽，本轮不再 accept
             }
+            perror("accept");
+            return;
         }
 
         // 连接数上限：超过直接关掉，不进入连接表

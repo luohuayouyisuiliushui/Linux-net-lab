@@ -108,7 +108,7 @@ void EpollServer::close_idle_connections() {
         auto it = connections_.find(fd);
         if(it == connections_.end()) continue;
         cout << "[Server] 空闲超时 " << cfg_.idle_timeout << "s，关闭 FD=" << fd << endl;
-        it->second->graceful_close();   // 有积压数据时先排空再关
+        it->second->force_close();   // 资源保护：不等排空，立即释放连接
     }
 }
 

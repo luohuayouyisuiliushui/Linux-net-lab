@@ -77,6 +77,14 @@ void Connection::graceful_close() {
     handle_close();
 }
 
+void Connection::force_close() {
+    // 与 graceful_close 的区别：这里不关心 send_buf_ 是否为空。
+    // 对端停读时接收窗口为 0，内核发送队列排不空，EPOLLOUT 永远不会就绪，
+    // 走 graceful 路径只会把关闭无限期推迟。资源保护路径必须立即收尾：
+    // 内核随后会对未发完的数据发 RST，对端立刻感知终止。
+    handle_close();
+}
+
 void Connection::flush_send_buf() {
     while(!send_buf_.empty()) {
         ssize_t n = send(fd_.get(), send_buf_.peek(), send_buf_.readable_bytes(), MSG_NOSIGNAL);

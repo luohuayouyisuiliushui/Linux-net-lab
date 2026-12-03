@@ -31,8 +31,11 @@ public:
     int fd() const { return fd_.get(); }
     // 距上次读写的秒数，用于空闲连接超时判断
     long idle_seconds() const;
-    // 请求关闭：把发送缓冲排空后再断开，不丢数据
+    // 请求关闭：把发送缓冲排空后再断开，不丢数据（用于对端 FIN 的收尾）
     void graceful_close();
+    // 立即关闭：不等待发送缓冲排空。用于资源保护路径（空闲回收、超限驱逐），
+    // 这类场景对端通常已停读，等排空等于永不关闭。
+    void force_close();
 
 private:
     void handle_read();

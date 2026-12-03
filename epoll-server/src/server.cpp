@@ -77,9 +77,14 @@ void EpollServer::stop() { main_loop_.quit(); }
 void EpollServer::run()  { main_loop_.loop(); }
 
 void EpollServer::remove_connection(int fd) {
-    if(connections_.find(fd) == connections_.end()) return;
-    main_loop_.remove_channel(connections_[fd]->get_channel());
-    connections_.erase(fd);
+    auto it = connections_.find(fd);
+    if(it == connections_.end()) return;
+    // 先摘 epoll，再把 shared_ptr 交给 loop 延后释放：
+    // 同批 epoll_wait 返回的事件里可能还有这条连接的 Channel*，
+    // 立即析构会让后续派发读到已释放内存。
+    main_loop_.remove_channel(it->second->get_channel());
+    main_loop_.retire(std::move(it->second));
+    connections_.erase(it);
 
     // 懒重建预留 fd：EMFILE 期间腾出的槽位可能到连接释放时才空出来
     if(idle_fd_ < 0) {

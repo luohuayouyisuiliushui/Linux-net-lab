@@ -18,6 +18,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 using namespace std;
 
@@ -38,6 +40,19 @@ static string pack_frame(uint32_t seq, const string& payload,
     memcpy(&out[2], &net_len, sizeof(net_len));
     memcpy(&out[4], &net_seq, sizeof(net_seq));
     out.append(payload);
+    return out;
+}
+
+// 构造头里显式写 body 长度、不跟 body 的帧：专供非法长度用例（len=0 / len>MAX）
+static string pack_frame_raw(uint32_t seq, uint16_t body_len, uint8_t type = TYPE_ECHO,
+                             uint8_t proto = PROTO) {
+    string out(HEADER_SIZE, '\0');
+    out[0] = static_cast<char>(proto);
+    out[1] = static_cast<char>(type);
+    uint16_t net_len = htons(body_len);
+    uint32_t net_seq = htonl(seq);
+    memcpy(&out[2], &net_len, sizeof(net_len));
+    memcpy(&out[4], &net_seq, sizeof(net_seq));
     return out;
 }
 
@@ -100,6 +115,11 @@ static int connect_to(const string& host, uint16_t port) {
         ::close(fd);
         return -1;
     }
+    // 所有 recv 统一 5s 上限：服务端挂住时测试要报 FAIL，不能永久阻塞
+    struct timeval tv{};
+    tv.tv_sec = 5;
+    tv.tv_usec = 0;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     return fd;
 }
 
@@ -107,6 +127,20 @@ static bool check(const Response& r, uint32_t exp_seq, uint8_t exp_type,
                   const string& exp_payload) {
     return r.ok && r.proto == PROTO && r.type == exp_type && r.seq == exp_seq &&
            r.payload == exp_payload;
+}
+
+// 等对端断开：FIN(recv==0) 与 RST(ECONNRESET/EPIPE) 都算服务端主动断开；
+// 超时、或还能读到数据，返回 false。避免把 RST 误判成 FAIL。
+static bool wait_closed(int fd, int timeout_ms = 3000) {
+    struct timeval tv{};
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    char c = 0;
+    ssize_t n = ::recv(fd, &c, 1, 0);
+    if(n == 0) return true;
+    if(n < 0 && (errno == ECONNRESET || errno == EPIPE)) return true;
+    return false;
 }
 
 static void report(const string& name, size_t planned, size_t ok, double sec,
@@ -601,9 +635,7 @@ static int run_edge(const string& host, uint16_t port) {
         if(fd >= 0) {
             string pkt = pack_frame(1, "xx", TYPE_ECHO, 9);
             ::send(fd, pkt.data(), pkt.size(), 0);
-            char c;
-            ssize_t n = ::recv(fd, &c, 1, 0);
-            bool ok = (n == 0);
+            bool ok = wait_closed(fd);
             cout << "[edge] 非法协议断开: " << (ok ? "PASS" : "FAIL") << "\n";
             if(!ok) ++fail;
             ::close(fd);
@@ -615,9 +647,7 @@ static int run_edge(const string& host, uint16_t port) {
         if(fd >= 0) {
             string pkt = pack_frame(1, "xx", 99);
             ::send(fd, pkt.data(), pkt.size(), 0);
-            char c;
-            ssize_t n = ::recv(fd, &c, 1, 0);
-            bool ok = (n == 0);
+            bool ok = wait_closed(fd);
             cout << "[edge] 非法 type 断开: " << (ok ? "PASS" : "FAIL") << "\n";
             if(!ok) ++fail;
             ::close(fd);
@@ -642,7 +672,49 @@ static int run_edge(const string& host, uint16_t port) {
             ::close(fd);
         } else ++fail;
     }
-    // 4.4 半关闭：发完 shutdown(SHUT_WR)，仍能收到回显
+    // 4.4 逐字节半包：每字节间隔 2ms，ET 下必须攒够整帧再回显
+    {
+        int fd = connect_to(host, port);
+        if(fd >= 0) {
+            string payload = "byte-by-byte";
+            string pkt = pack_frame(77, payload);
+            bool sent = true;
+            for(char ch : pkt) {
+                if(::send(fd, &ch, 1, 0) != 1) { sent = false; break; }
+                usleep(2000);
+            }
+            Response r = sent ? recv_one(fd) : Response{};
+            bool ok = sent && check(r, 77, TYPE_ECHO, payload);
+            cout << "[edge] 逐字节半包: " << (ok ? "PASS" : "FAIL") << "\n";
+            if(!ok) ++fail;
+            ::close(fd);
+        } else ++fail;
+    }
+    // 4.5 非法长度：len=0 / len>MAX，服务端必须在读完头后主动断开
+    {
+        int fd = connect_to(host, port);
+        if(fd >= 0) {
+            string pkt = pack_frame_raw(1, 0);
+            ::send(fd, pkt.data(), pkt.size(), 0);
+            bool ok = wait_closed(fd);
+            cout << "[edge] 非法长度(len=0) 断开: " << (ok ? "PASS" : "FAIL") << "\n";
+            if(!ok) ++fail;
+            ::close(fd);
+        } else ++fail;
+    }
+    {
+        int fd = connect_to(host, port);
+        if(fd >= 0) {
+            uint16_t over = static_cast<uint16_t>(FrameCodec::MAX_BODY_LEN + 1);
+            string pkt = pack_frame_raw(2, over);
+            ::send(fd, pkt.data(), pkt.size(), 0);
+            bool ok = wait_closed(fd);
+            cout << "[edge] 非法长度(len>MAX) 断开: " << (ok ? "PASS" : "FAIL") << "\n";
+            if(!ok) ++fail;
+            ::close(fd);
+        } else ++fail;
+    }
+    // 4.6 半关闭：发完 shutdown(SHUT_WR)，仍能收到回显
     {
         int fd = connect_to(host, port);
         if(fd >= 0) {
@@ -651,7 +723,7 @@ static int run_edge(const string& host, uint16_t port) {
             ::send(fd, pkt.data(), pkt.size(), 0);
             ::shutdown(fd, SHUT_WR);
             string got;
-            char buf[NET_READ_BUF_SIZE];
+            char buf[net::kReadBufSize];
             ssize_t n;
             while((n = ::recv(fd, buf, sizeof(buf), 0)) > 0) got.append(buf, static_cast<size_t>(n));
             bool ok = (got == pkt);
@@ -672,7 +744,7 @@ int main(int argc, char* argv[]) {
 
     if(argc < 4) {
         cerr << "usage: " << argv[0]
-                  << " <host> <port> <seq|pipeline|concurrent|edge> [count] [conns] [batch]\n"
+                  << " <host> <port> <ping|seq|pipeline|concurrent|edge> [count] [conns] [batch]\n"
                   << "       " << argv[0] << " unit             只跑单元测试，不需要服务端\n";
         return 1;
     }
@@ -684,6 +756,12 @@ int main(int argc, char* argv[]) {
     size_t batch = argc > 6 ? strtoul(argv[6], nullptr, 10) : 1;
     if(port <= 0 || port > 65535) { cerr << "invalid port\n"; return 1; }
 
+    if(mode == "ping") {
+        int fd = connect_to(host, static_cast<uint16_t>(port));
+        if(fd < 0) return 1;
+        ::close(fd);
+        return 0;
+    }
     if(mode == "seq")            return run_seq(host, static_cast<uint16_t>(port), count);
     if(mode == "pipeline")       return run_pipeline(host, static_cast<uint16_t>(port), count);
     if(mode == "concurrent")     return run_concurrent(host, static_cast<uint16_t>(port), conns, count, batch);

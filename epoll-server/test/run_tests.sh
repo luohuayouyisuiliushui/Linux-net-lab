@@ -33,7 +33,7 @@ trap 'kill -TERM "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/nu
 # 等待端口就绪
 i=0
 while [ $i -lt 50 ]; do
-    if "$CLIENT" 127.0.0.1 "$PORT" edge >/dev/null 2>&1; then break; fi
+    if "$CLIENT" 127.0.0.1 "$PORT" ping >/dev/null 2>&1; then break; fi
     i=$((i + 1))
     sleep 0.1
 done

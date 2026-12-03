@@ -13,7 +13,9 @@ class Connection : public enable_shared_from_this<Connection> {
 public:
     using CloseCallback = function<void(int)>;
     using MessageCallback = function<void(int, const FrameCodec::ParsedMessage&)>;
-    explicit Connection(EventLoop* loop, UniqueFd&& fd, MessageCallback msg_cb, CloseCallback close_cb);
+    // send_high_water：发送缓冲高水位，0 表示关闭背压保护
+    explicit Connection(EventLoop* loop, UniqueFd&& fd, MessageCallback msg_cb, CloseCallback close_cb,
+                        std::size_t send_high_water = net::kDefaultSendHighWater);
     ~Connection();
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
@@ -51,4 +53,6 @@ private:
     bool closed_ = false;
     // 对端已半关闭：发送缓冲排空后立即收尾（避免丢掉最后一批回显）
     bool close_after_flush_ = false;
+    // 发送缓冲高水位（字节），0 = 关闭；由 ServerConfig 注入
+    std::size_t send_high_water_ = net::kDefaultSendHighWater;
 };

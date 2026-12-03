@@ -23,7 +23,7 @@ public:
     };
     static constexpr uint8_t  PROTO_VERSION = 1;
     static constexpr uint8_t  TYPE_ECHO     = 1;
-    static constexpr uint16_t MAX_BODY_LEN  = NET_MAX_BODY_LEN;   // 编译期可调，见 config.hpp
+    static constexpr uint16_t MAX_BODY_LEN  = static_cast<uint16_t>(net::kMaxBodyLen);   // 见 config.hpp
     static constexpr size_t   HEADER_SIZE   = 8;   // protocol(1) + type(1) + length(2) + seq(4)
 
     // 把 Header 序列化成 8 字节网络序（echo 原样回显时用）

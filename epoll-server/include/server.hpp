@@ -19,6 +19,7 @@ using BusinessHandler = function<void(Connection&, const FrameCodec::ParsedMessa
 // 连接表归 Server 对象所有。
 class EpollServer {
 private:
+    ServerConfig cfg_;                  // 必须最先声明：后续成员的初始化会读它
     EventLoop main_loop_;
     UniqueFd listen_fd_;
     UniqueFd timer_fd_;                 // 周期定时器，用于扫描空闲连接
@@ -27,12 +28,10 @@ private:
     unique_ptr<Channel> timer_channel_;
     BusinessHandler handler_;
     int idle_fd_ = -1;   // EMFILE 时预留的 fd
-    size_t backlog_ = net::kDefaultBacklog;
 
 public:
-    // handler 必填：Server 不假设任何业务语义
-    EpollServer(uint16_t port, BusinessHandler handler,
-                size_t backlog = net::kDefaultBacklog);
+    // cfg 由 main 从命令行填好；handler 必填，Server 不假设任何业务语义
+    EpollServer(ServerConfig cfg, BusinessHandler handler);
     ~EpollServer();
     EpollServer(const EpollServer&) = delete;
     EpollServer& operator=(const EpollServer&) = delete;

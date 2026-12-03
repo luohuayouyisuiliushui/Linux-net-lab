@@ -18,13 +18,12 @@ int EpollServer::set_nonblocking(int fd) {
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
-EpollServer::EpollServer(uint16_t port, BusinessHandler handler, size_t backlog)
-    : handler_(move(handler))
+EpollServer::EpollServer(ServerConfig cfg, BusinessHandler handler)
+    : cfg_(move(cfg)), handler_(move(handler))
 {
     if(!handler_)
         throw runtime_error("EpollServer 需要一个业务处理器，不能为空");
-    if(backlog == 0) backlog = 1;
-    backlog_ = backlog;
+    if(cfg_.backlog == 0) cfg_.backlog = 1;
 
     listen_fd_.reset(socket(AF_INET, SOCK_STREAM, 0));
     if(listen_fd_.get() < 0)
@@ -34,7 +33,7 @@ EpollServer::EpollServer(uint16_t port, BusinessHandler handler, size_t backlog)
 
     struct sockaddr_in addr{};
     addr.sin_family      = AF_INET;
-    addr.sin_port        = htons(port);
+    addr.sin_port        = htons(cfg_.port);
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
 
     int opt = 1;
@@ -42,7 +41,7 @@ EpollServer::EpollServer(uint16_t port, BusinessHandler handler, size_t backlog)
         throw runtime_error("setsockopt failed: " + string(strerror(errno)));
     if(bind(listen_fd_.get(), reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0)
         throw runtime_error("bind call failed: " + string(strerror(errno)));
-    if(listen(listen_fd_.get(), static_cast<int>(backlog_)) < 0)
+    if(listen(listen_fd_.get(), static_cast<int>(cfg_.backlog)) < 0)
         throw runtime_error("listen call failed: " + string(strerror(errno)));
 
     // 预留一个 fd：EMFILE 时腾出来完成一次 accept，避免 ET 模式下连接饥饿
@@ -53,13 +52,13 @@ EpollServer::EpollServer(uint16_t port, BusinessHandler handler, size_t backlog)
     accept_channel_->enable_reading();
 
     // 周期定时器：只做一件事——把长时间没有读写的连接关掉
-    if(NET_IDLE_TIMEOUT_SEC > 0) {
+    if(cfg_.idle_timeout > 0) {
         timer_fd_.reset(timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
         if(timer_fd_.get() < 0)
             throw runtime_error("timerfd_create failed: " + string(strerror(errno)));
         struct itimerspec spec{};
-        spec.it_interval.tv_sec = NET_TIMER_TICK_SEC;
-        spec.it_value.tv_sec    = NET_TIMER_TICK_SEC;
+        spec.it_interval.tv_sec = cfg_.timer_tick;
+        spec.it_value.tv_sec    = cfg_.timer_tick;
         if(timerfd_settime(timer_fd_.get(), 0, &spec, nullptr) < 0)
             throw runtime_error("timerfd_settime failed: " + string(strerror(errno)));
 
@@ -95,20 +94,20 @@ void EpollServer::handle_timer() {
 }
 
 void EpollServer::close_idle_connections() {
-    if(NET_IDLE_TIMEOUT_SEC <= 0) return;
+    if(cfg_.idle_timeout <= 0) return;
 
     // 收集先于删除：close 回调里会 erase connections_，边遍历边删会失效
     vector<int> expired;
     expired.reserve(8);
     for(const auto& kv : connections_) {
         const auto& conn = kv.second;
-        if(conn->idle_seconds() >= NET_IDLE_TIMEOUT_SEC)
+        if(conn->idle_seconds() >= cfg_.idle_timeout)
             expired.push_back(kv.first);
     }
     for(int fd : expired) {
         auto it = connections_.find(fd);
         if(it == connections_.end()) continue;
-        cout << "[Server] 空闲超时 " << NET_IDLE_TIMEOUT_SEC << "s，关闭 FD=" << fd << endl;
+        cout << "[Server] 空闲超时 " << cfg_.idle_timeout << "s，关闭 FD=" << fd << endl;
         it->second->graceful_close();   // 有积压数据时先排空再关
     }
 }
@@ -138,9 +137,8 @@ void EpollServer::handle_new_connection() {
         }
 
         // 连接数上限：超过直接关掉，不进入连接表
-        if(NET_MAX_CONNECTIONS > 0 &&
-           connections_.size() >= static_cast<size_t>(NET_MAX_CONNECTIONS)) {
-            cerr << "[Server] 连接数已达上限 " << NET_MAX_CONNECTIONS
+        if(cfg_.max_connections > 0 && connections_.size() >= cfg_.max_connections) {
+            cerr << "[Server] 连接数已达上限 " << cfg_.max_connections
                  << "，拒绝新连接 FD=" << conn_fd << endl;
             ::close(conn_fd);
             continue;
@@ -155,13 +153,14 @@ void EpollServer::handle_new_connection() {
         // 业务回调：只做查表与转发，具体处理由注入的 handler 决定
         auto conn = make_shared<Connection>(&main_loop_, UniqueFd{conn_fd},
             [this](int fd, const FrameCodec::ParsedMessage& msg) {
-                if(NET_LOG_PER_PACKET)  // 逐包日志开关见 config.hpp
+                if(cfg_.verbose)  // 逐包日志由 --verbose 打开
                     cout << "[Server 收包] FD=" << fd << " Payload=" << msg.payload << endl;
                 auto it = this->connections_.find(fd);
                 if(it != this->connections_.end())
                     this->handler_(*it->second, msg);
             },
-            [this](int fd) { this->remove_connection(fd); });
+            [this](int fd) { this->remove_connection(fd); },
+            cfg_.send_high_water);
         conn->get_channel()->tie(conn);
         connections_[conn_fd] = conn;
         conn->connect_established();

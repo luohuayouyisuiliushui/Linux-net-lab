@@ -7,8 +7,10 @@
 #include <utility>   
 using namespace std;
 
-Connection::Connection(EventLoop* loop, UniqueFd&& fd, MessageCallback msg_cb, CloseCallback close_cb)
-    : fd_(move(fd)), channel_(make_unique<Channel>(loop, fd_.get())), msg_cb_(move(msg_cb)), close_cb_(move(close_cb))
+Connection::Connection(EventLoop* loop, UniqueFd&& fd, MessageCallback msg_cb, CloseCallback close_cb,
+                       size_t send_high_water)
+    : fd_(move(fd)), channel_(make_unique<Channel>(loop, fd_.get())), msg_cb_(move(msg_cb)),
+      close_cb_(move(close_cb)), send_high_water_(send_high_water)
 {
     channel_->set_read_callback([this]() { this->handle_read(); });
     channel_->set_write_callback([this]() { this->handle_write(); });
@@ -40,10 +42,10 @@ void Connection::send_frame(const FrameCodec::Header& hdr, const string& payload
     packet.append(payload);
 
     // 高水位：对端只发不收时 send_buf_ 会一直涨，超过阈值判定为慢客户端，
-    // 直接断开，避免单连接耗尽服务端内存。
-    if(NET_SEND_HIGH_WATER > 0 &&
-       send_buf_.readable_bytes() + packet.size() > static_cast<size_t>(NET_SEND_HIGH_WATER)) {
-        cerr << "[Connection] 发送缓冲超过高水位 " << NET_SEND_HIGH_WATER
+    // 直接断开，避免单连接耗尽服务端内存。阈值来自 ServerConfig，0 表示关闭。
+    if(send_high_water_ > 0 &&
+       send_buf_.readable_bytes() + packet.size() > send_high_water_) {
+        cerr << "[Connection] 发送缓冲超过高水位 " << send_high_water_
              << " 字节，断开慢客户端 FD=" << fd_.get() << endl;
         handle_close();
         return;
@@ -80,6 +82,7 @@ void Connection::flush_send_buf() {
         ssize_t n = send(fd_.get(), send_buf_.peek(), send_buf_.readable_bytes(), MSG_NOSIGNAL);
         if(n > 0) {
             send_buf_.retrieve(static_cast<size_t>(n));   // O(1) 前移读游标，不搬移内存
+            touch();   // 写成功同样算连接活跃：主动推送的场景下不会有读事件
         } else if(n == 0) {
             // send 返回 0 对流式 socket 极少见，但若不处理会在这里死循环卡死整个 loop
             break;
@@ -110,7 +113,7 @@ void Connection::flush_send_buf() {
 
 void Connection::handle_read() {
     auto guard = shared_from_this();
-    char buf[NET_READ_BUF_SIZE];
+    char buf[net::kReadBufSize];
     while(!closed_) {
         ssize_t n = recv(fd_.get(), buf, sizeof(buf), 0);
         if(n < 0) {

@@ -11,7 +11,7 @@ using namespace std;
 // 才做一次低频搬移（make_space），多数收发是纯指针推进。
 class Buffer {
 public:
-    explicit Buffer(size_t initial_size = NET_BUFFER_INIT_SIZE)
+    explicit Buffer(size_t initial_size = net::kBufferInitSize)
         : buffer_(initial_size), read_index_(0), write_index_(0) {}
 
     size_t readable_bytes() const { return write_index_ - read_index_; }

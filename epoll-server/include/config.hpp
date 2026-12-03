@@ -3,86 +3,73 @@
 #include <cstdint>
 
 // ============================================================================
-// 服务端可调参数集中表
-//   - 编译期参数：用 -D 覆盖，例如
-//       g++ ... -DNET_MAX_BODY_LEN=4096 -DNET_EVENTS_MAX=128 ...
-//   - 运行期参数：main 的命令行参数（端口 / worker 数 / backlog）优先于此处的默认值
+// 配置分两层，判据是「改它会不会改变内存布局或协议边界」
+//
+//   ① 编译期常量  net::kXxx
+//        进数组大小 / 协议上限 / static_assert。改它必须重编译。
+//        仍可用 -D 覆盖（例：CI 拿两种上限各编一遍做边界测试），
+//        但宏只出现在本文件，其它翻译单元一律写 net::kXxx。
+//
+//   ② 运行期配置  ServerConfig
+//        只影响策略，不影响布局。命令行填充，进程启动时定死。
+//        一个对象就是「当前生效配置」的全集，可用 --dump-config 打印。
+//
+// 经验规则：能在运行时调的绝不编译期；每个值只有一个来源。
 // ============================================================================
 
-// ---- 协议上限：单帧 body 最大字节数（帧头 length 是 uint16_t，硬上限 65535）----
+// ---- ① 编译期常量（-D 可覆盖，宏只在本文件出现）----
+
+// 单帧 body 上限：进协议校验，改了帧边界就变
 #ifndef NET_MAX_BODY_LEN
 #define NET_MAX_BODY_LEN 1024
 #endif
 static_assert(NET_MAX_BODY_LEN > 0 && NET_MAX_BODY_LEN <= 65535,
-              "NET_MAX_BODY_LEN 必须在 1..65535 之间（帧头 length 为 uint16_t）");
+              "NET_MAX_BODY_LEN 必须在 1..65535（帧头 length 为 uint16_t）");
 
-// ---- listen backlog：未 accept 的连接队列长度 ----
-#ifndef NET_BACKLOG
-#define NET_BACKLOG 128
-#endif
-
-// ---- epoll_wait 单次最多取出的事件数（栈数组大小）----
+// epoll_wait 单次最多取出的就绪事件数：决定栈数组大小
 #ifndef NET_EVENTS_MAX
 #define NET_EVENTS_MAX 64
 #endif
 static_assert(NET_EVENTS_MAX > 0 && NET_EVENTS_MAX <= 4096,
               "NET_EVENTS_MAX 过大将占用过多栈空间");
 
-// ---- 单次 recv 的临时缓冲大小（栈数组大小）----
+// 单次 recv 的临时缓冲：决定栈数组大小
 #ifndef NET_READ_BUF_SIZE
 #define NET_READ_BUF_SIZE 4096
 #endif
 static_assert(NET_READ_BUF_SIZE >= 64, "NET_READ_BUF_SIZE 过小会显著降低吞吐");
 
-// ---- 每个连接收发缓冲区的初始容量 ----
-#ifndef NET_BUFFER_INIT_SIZE
-#define NET_BUFFER_INIT_SIZE 1024
-#endif
-
-// ---- 是否逐包打印收包日志：高并发下同步 stdout 会拖慢事件循环，默认关闭 ----
-#ifndef NET_LOG_PER_PACKET
-#define NET_LOG_PER_PACKET 0
-#endif
-
-// ============================================================================
-// 过载保护
-// ============================================================================
-
-// ---- 单连接发送缓冲区高水位（字节）----
-// 对端只发不收时，send_buf_ 会持续增长。超过此值判定为慢客户端并断开，
-// 避免一个连接把服务端内存吃光。0 表示关闭该保护。
-#ifndef NET_SEND_HIGH_WATER
-#define NET_SEND_HIGH_WATER (1024 * 1024)
-#endif
-static_assert(NET_SEND_HIGH_WATER >= 0, "NET_SEND_HIGH_WATER 不能为负");
-
-// ---- 同时在线连接数上限：超过后拒绝新连接。0 表示不限制 ----
-#ifndef NET_MAX_CONNECTIONS
-#define NET_MAX_CONNECTIONS 10000
-#endif
-static_assert(NET_MAX_CONNECTIONS >= 0, "NET_MAX_CONNECTIONS 不能为负");
-
-// ---- 空闲连接超时（秒）：超过此时长无任何读写的连接会被关闭。0 表示不启用 ----
-#ifndef NET_IDLE_TIMEOUT_SEC
-#define NET_IDLE_TIMEOUT_SEC 300
-#endif
-static_assert(NET_IDLE_TIMEOUT_SEC >= 0, "NET_IDLE_TIMEOUT_SEC 不能为负");
-
-// ---- 定时扫描周期（秒）：多久检查一次空闲连接 ----
-#ifndef NET_TIMER_TICK_SEC
-#define NET_TIMER_TICK_SEC 10
-#endif
-static_assert(NET_TIMER_TICK_SEC > 0, "NET_TIMER_TICK_SEC 必须大于 0");
-
 namespace net {
-// 版本号：main.cpp 的 -v/--version 从此读取，避免多处硬编码
+
+inline constexpr std::size_t kMaxBodyLen     = NET_MAX_BODY_LEN;
+inline constexpr std::size_t kEventsMax      = NET_EVENTS_MAX;
+inline constexpr std::size_t kReadBufSize    = NET_READ_BUF_SIZE;
+
+// 每连接收发缓冲区的初始容量：只影响首次分配，不影响布局
+inline constexpr std::size_t kBufferInitSize = 1024;
+
 inline constexpr const char* kVersion = "1.0.0";
 
-// 运行期可调参数的默认值（命令行未指定时使用）
-inline constexpr uint16_t kDefaultPort       = 2222;
-inline constexpr size_t   kDefaultBacklog    = NET_BACKLOG;
-inline constexpr size_t   kSendHighWater     = NET_SEND_HIGH_WATER;
-inline constexpr size_t   kMaxConnections    = NET_MAX_CONNECTIONS;
-inline constexpr int      kIdleTimeoutSec    = NET_IDLE_TIMEOUT_SEC;
-inline constexpr int      kTimerTickSec      = NET_TIMER_TICK_SEC;
-}
+// ---- ② 运行期配置的默认值（唯一来源，ServerConfig 从这里取初值）----
+inline constexpr std::uint16_t kDefaultPort            = 2222;
+inline constexpr std::size_t   kDefaultBacklog         = 128;
+inline constexpr std::size_t   kDefaultSendHighWater   = 1024 * 1024;   // 0 = 关闭
+inline constexpr std::size_t   kDefaultMaxConnections  = 10000;         // 0 = 不限制
+inline constexpr int           kDefaultIdleTimeoutSec  = 300;           // 0 = 关闭
+inline constexpr int           kDefaultTimerTickSec    = 10;
+
+} // namespace net
+
+// ============================================================================
+// 运行期配置：进程启动时由命令行填好，之后只读。
+// 每个字段的 0 语义都在注释里写死，不允许靠调用方猜。
+// ============================================================================
+struct ServerConfig {
+    std::uint16_t port            = net::kDefaultPort;
+    std::size_t   backlog         = net::kDefaultBacklog;
+    std::size_t   send_high_water = net::kDefaultSendHighWater;   // 0 = 关闭背压保护
+    std::size_t   max_connections = net::kDefaultMaxConnections;  // 0 = 不限制
+    int           idle_timeout    = net::kDefaultIdleTimeoutSec;  // 秒，0 = 关闭空闲回收
+    int           timer_tick      = net::kDefaultTimerTickSec;    // 秒，必须 > 0
+    bool          verbose         = false;                        // 逐包日志
+};

@@ -1,0 +1,130 @@
+================================================================
+ epoll-server（单线程 ET Reactor）验收记录
+ 日期      2026-12-04
+ 被测版本  ca3b10f  fix(eventloop): 连接析构延后到本批事件派发完，消除 Channel 悬空
+ 快照方式  git archive HEAD epoll-server | tar -x -C /tmp/epoll-run
+ 环境      WSL2 / Linux 6.18.33.2-microsoft-standard-WSL2 / g++ 15.2.0 / 8 vCPU
+ 说明      服务端单线程；每条命令均为实际执行，输出为原样摘录
+================================================================
+
+----------------------------------------------------------------
+ 1. 构建（-Wall -Wextra，零警告）
+----------------------------------------------------------------
+$ make -j4
+g++ -std=c++17 -Wall -Wextra -O2 -Iinclude -DNET_MAX_BODY_LEN=1024 -DNET_EVENTS_MAX=64 -DNET_READ_BUF_SIZE=4096 -c src/server.cpp -o build/server.o
+g++ -std=c++17 -Wall -Wextra -O2 -Iinclude test/test_client.cpp -o build/test_client -pthread
+g++ -std=c++17 -Wall -Wextra -O2 build/channel.o build/connection.o build/eventloop.o build/main.o build/server.o -o build/epoll_server -pthread
+（无任何 warning 输出）
+
+----------------------------------------------------------------
+ 2. 单元测试（Buffer / FrameCodec，不需要服务端）
+----------------------------------------------------------------
+$ ./build/test_client unit
+断言 2069 个，失败 0 个
+UNIT-TEST-OK
+
+----------------------------------------------------------------
+ 3. 端到端全量（C++ 客户端 + Python 客户端，8 条协议边界 + 三种压力模式）
+----------------------------------------------------------------
+$ sh test/run_tests.sh -p 2350
+（C++ 侧：8 条边界用例通过；seq 300 / pipeline 500 / concurrent 300 全过）
+[pipeline] 计划 500  成功 500  失败 0
+[pipeline] 总耗时 0.007 s
+[pipeline] 吞吐 69408 req/s
+=== python3 test/test_client.py 127.0.0.1 2350 concurrent 20 10 10 ===
+[concurrent] 计划 2000  成功 2000  失败 0
+[concurrent] 总耗时 0.474 s
+[concurrent] 吞吐 4216 req/s
+[concurrent] RTT 平均 45.37ms  p95 54.07  p99 55.29
+全部用例通过
+
+注：pipeline 为单连接连续压入不回读，测的是服务端解析+回写的纯处理速度；
+    concurrent 为 20 连接 × 每连接 100 请求，RTT 含客户端排队，故吞吐低于 pipeline。
+
+----------------------------------------------------------------
+ 4. ASan + UBSan（含 LeakSanitizer）
+----------------------------------------------------------------
+$ make asan -j4
+g++ ... -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer ... build-asan/epoll_server -pthread
+
+$ ASAN_OPTIONS=detect_leaks=1 ./build-asan/test_client unit
+断言 2069 个，失败 0 个
+UNIT-TEST-OK
+
+$ ASAN_OPTIONS=detect_leaks=1 sh test/run_tests.sh -p 2354 build-asan
+（四种网络模式全部通过）
+全部用例通过
+
+$ grep -cE 'AddressSanitizer|LeakSanitizer|runtime error' /tmp/asan_run.log
+0
+
+即：整套用例在 ASan+UBSan 下 0 报告，detect_leaks=1 下 0 泄漏。
+
+----------------------------------------------------------------
+ 5. fd 对账（EMFILE 路径：关预留 fd -> accept -> 立即关掉新连接 -> 重建预留 fd）
+----------------------------------------------------------------
+$ (ulimit -n 40; ./build/epoll_server --port 2355 ...) &
+$ python3 -c "60 条连接压上去并保持"
+BASE=8        # 启动后基线
+DURING=40     # 打满 fd 上限期间
+AFTER=8       # 客户端断开后回落，与基线一致（无 fd 泄漏）
+预留fd=1      # 预留 fd 仍指向 /dev/null
+告警=0        # 日志中无 EMFILE / 重建失败
+
+对照（修复前 9cdac75，同参数）：BASE=9 -> DURING=40 -> AFTER=8，少一个不回，
+预留 fd 消失，告警 20 条。
+
+----------------------------------------------------------------
+ 6. 背压实验 A：默认高水位 1 MiB，慢客户端被主动断开
+----------------------------------------------------------------
+$ ./build/epoll_server --port 2351 &              # 默认 --high-water 1048576
+$ python3 slow_client.py 2351 3                   # 7680 帧 × 1024B，发完不读
+高水位告警=1
+[server] [Connection] 发送缓冲超过高水位 1048576 字节，断开慢客户端 FD=9
+[client] recv 5128 bytes, frames=4
+[client] md5_match=False
+[client] RESULT FAIL
+
+即：对端只发不收 → 发送缓冲积压超 1 MiB → 服务端单条告警后断开，客户端收到 RST，
+不会无限吃内存。
+
+----------------------------------------------------------------
+ 7. 背压实验 B：关闭高水位（--high-water 0），验证 ET 下不轮询、由 EPOLLOUT 唤醒
+----------------------------------------------------------------
+$ ./build/epoll_server --port 2352 --high-water 0 &
+$ python3 slow_client.py 2352 14                  # SO_RCVBUF=4096，发 7,925,760 B 后停读 12s
+
+--- t=3s ---
+Recv-Q   Send-Q      Local Address:Port     Peer Address:Port
+0        1792000     127.0.0.1:2352         127.0.0.1:42052
+--- t=8s ---
+Recv-Q   Send-Q      Local Address:Port     Peer Address:Port
+0        1792000     127.0.0.1:2352         127.0.0.1:42052
+
+服务端进程 CPU：0.0%（top -b -n 2 -d 3，阻塞期间两次采样）
+
+[client] resume read
+[client] recv 7925760 bytes, frames=7680
+[client] md5_match=True
+[client] RESULT OK
+
+VmHWM: 12424 kB
+
+读数解释：
+- 对端窗口为 0 后，Send-Q 停在 1,792,000 B 不再增长，说明服务端没有继续往里塞；
+- 阻塞期间进程 CPU 为 0.0%，说明事件循环没有对 EPOLLOUT 做忙轮询；
+- 恢复读之后 7,925,760 B / 7680 帧全部到达且 md5 一致，说明挂起的发送缓冲完整保留，
+  唤醒源只能是内核在发送队列腾空后投递的 EPOLLOUT。
+  代码里 enable_writing()/disable_writing() 目前没有挂载/摘除日志，
+  因此这一条按"CPU=0 且 Send-Q 不动 + 恢复后数据完整"的推断口径陈述，
+  不声称日志中直接可见 EPOLLOUT 挂载（计数日志列入后续版本）。
+
+----------------------------------------------------------------
+ 8. 结论
+----------------------------------------------------------------
+- 编译零警告；单测 2069 断言 0 失败；端到端全量通过。
+- ASan+UBSan+LSan 下 0 报告、0 泄漏。
+- fd 在 EMFILE 路径上能回到基线，预留 fd 保持有效。
+- 背压两条路径都成立：默认策略断开慢客户端；关掉策略后由 EPOLLOUT 驱动续传，不轮询、不丢数据。
+- 已知限制：单帧 body 上限 1024 B（NET_MAX_BODY_LEN），压测客户端须按此构造帧。
+================================================================

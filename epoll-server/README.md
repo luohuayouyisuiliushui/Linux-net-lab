@@ -69,16 +69,22 @@ make help       # 显示可调参数当前值
 make run ARGS="-p 2222"
 ```
 
-命令行参数：
+命令行参数（全部运行期生效，不需要重新编译）：
 
 | 参数 | 说明 | 默认 |
 |---|---|---|
 | `-p, --port <n>` | 监听端口 1..65535 | 2222 |
 | `-b, --backlog <n>` | listen 队列长度 1..65535 | 128 |
+| `--high-water <n>` | 单连接发送缓冲高水位（字节），0 = 关闭 | 1048576 |
+| `--max-conn <n>` | 并发连接上限，0 = 不限制 | 10000 |
+| `--idle-timeout <n>` | 空闲连接超时（秒），0 = 关闭 | 300 |
+| `--timer-tick <n>` | 空闲扫描周期（秒），必须 ≥ 1 | 10 |
+| `--verbose` | 打印逐包日志 | 关 |
+| `--dump-config` | 打印当前生效配置后退出，不启动服务 | — |
 | `-h, --help` | 帮助 | — |
 | `-v, --version` | 版本 | — |
 
-同时兼容位置参数写法 `./build/epoll_server 2222 128`，但与选项混用会报错。
+只接受选项形式；位置参数（如 `./build/epoll_server 2222 128`）会报错并返回 2。
 
 退出码：`0` 正常，`2` 命令行用法错误，`1` 运行期异常。
 
@@ -93,6 +99,9 @@ make unit      # 只跑单元测试（毫秒级，不需要服务端）
 
 `make test` 先跑单元测试（`test_client unit`），再启动服务端、等待端口就绪、
 依次跑 C++ 与 Python 的四种网络模式，最后检查日志中是否有 sanitizer 报错。
+
+最近一次完整验收的原始读数（构建、单测、端到端、ASan、fd 对账、背压两条路径）
+记录在 [test.log](test.log)。
 
 单元测试与网络用例在同一个可执行文件里，用模式区分：`test_client unit` 只跑内部断言，
 不需要地址与端口。
@@ -110,7 +119,9 @@ python3 test/test_client.py 127.0.0.1 2222 concurrent 20 10 10
 
 ## 配置
 
-`include/config.hpp` 中定义，`#ifndef` 保护，编译期可覆盖：
+配置分两层，判据是「改它会不会改变内存布局或协议边界」。
+
+编译期常量只有三个，改了一定要重新编译，可在 `make` 时用同名变量覆盖：
 
 ```sh
 make NET_MAX_BODY_LEN=4096
@@ -118,16 +129,12 @@ make NET_MAX_BODY_LEN=4096
 
 | 宏 | 含义 | 默认 |
 |---|---|---|
-| `NET_MAX_BODY_LEN` | 单帧 body 上限 | 1024 |
-| `NET_BACKLOG` | listen 队列长度默认值 | 128 |
-| `NET_EVENTS_MAX` | `epoll_wait` 单次取出的最大事件数 | 64 |
+| `NET_MAX_BODY_LEN` | 单帧 body 上限（进协议校验，1..65535） | 1024 |
+| `NET_EVENTS_MAX` | `epoll_wait` 单次取出的最大事件数（决定栈数组） | 64 |
 | `NET_READ_BUF_SIZE` | 单次 `recv` 的栈缓冲大小 | 4096 |
-| `NET_BUFFER_INIT_SIZE` | 每连接收发缓冲初始容量 | 1024 |
-| `NET_LOG_PER_PACKET` | 是否逐包打印 | 0 |
-| `NET_SEND_HIGH_WATER` | 单连接发送缓冲上限（字节），超过断开慢客户端；0 关闭 | 1048576 |
-| `NET_MAX_CONNECTIONS` | 同时在线连接数上限；0 不限制 | 10000 |
-| `NET_IDLE_TIMEOUT_SEC` | 空闲连接超时（秒）；0 不启用 | 300 |
-| `NET_TIMER_TICK_SEC` | 空闲扫描周期（秒） | 10 |
+
+其余全部是运行期配置（`ServerConfig`，命令行填充，进程内只读），
+默认值集中在 `config.hpp` 的 `net::kDefault*`，用 `--help` 或 `--dump-config` 查看当前值。
 
 ## 业务接入
 
@@ -157,25 +164,27 @@ void operator()(Connection& conn, const FrameCodec::ParsedMessage& msg) const {
 
 ## 过载保护
 
-三个机制，都由 `config.hpp` 的编译期参数控制，设为 0 可关闭：
+三个机制，都由运行期参数控制，设为 0 可关闭：
 
-| 机制 | 默认 | 触发后行为 |
-|---|---|---|
-| 发送缓冲高水位 | 1 MiB | 对端只发不收导致积压超限时，判为慢客户端并断开 |
-| 连接数上限 | 10000 | 超限时直接 `close` 新连接，不进入连接表 |
-| 空闲连接超时 | 300 秒 | 由 `timerfd` 周期扫描，超时连接待发送缓冲排空后关闭 |
+| 机制 | 参数 | 默认 | 触发后行为 |
+|---|---|---|---|
+| 发送缓冲高水位 | `--high-water` | 1 MiB | 对端只发不收导致积压超限时，判为慢客户端并断开 |
+| 连接数上限 | `--max-conn` | 10000 | 超限时直接 `close` 新连接，不进入连接表 |
+| 空闲连接超时 | `--idle-timeout` | 300 秒 | 由 `timerfd` 周期扫描，超时连接直接关闭 |
 
-`timerfd` 周期为 `NET_TIMER_TICK_SEC`（默认 10 秒）。选它而不是时间轮，是因为
+`timerfd` 周期为 `--timer-tick`（默认 10 秒）。选它而不是时间轮，是因为
 扫描一万条连接只需几十微秒，而时间轮的槽位维护与级联在连接数不到十万级时
 没有收益。
 
 验证方式（用较小的阈值便于复现）：
 
 ```sh
-make NET_SEND_HIGH_WATER=8192 NET_IDLE_TIMEOUT_SEC=0     # 慢客户端
-make NET_IDLE_TIMEOUT_SEC=2 NET_TIMER_TICK_SEC=1          # 空闲超时
-make NET_MAX_CONNECTIONS=3                                # 连接数上限
+./build/epoll_server --high-water 0            # 关闭高水位，观察 Send-Q 与 CPU
+./build/epoll_server --idle-timeout 2 --timer-tick 1   # 空闲超时
+./build/epoll_server --max-conn 3              # 连接数上限
 ```
+
+两条背压路径的实测读数见 [test.log](test.log)。
 
 ## 协议
 
@@ -195,7 +204,7 @@ make NET_MAX_CONNECTIONS=3                                # 连接数上限
 | `length` | 2B | **body** 长度，不含头 |
 | `seq_id` | 4B | 请求序号，回显时原样带回 |
 
-非法 `protocol` / 非法 `type` / `length == 0` / `length >= NET_MAX_BODY_LEN` 都会判为坏帧并断开连接。
+非法 `protocol` / 非法 `type` / `length == 0` / `length > NET_MAX_BODY_LEN` 都会判为坏帧并断开连接（上限本身合法）。
 
 ## 日志
 

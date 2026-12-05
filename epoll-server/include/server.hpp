@@ -45,4 +45,5 @@ private:
     void handle_timer();
     void remove_connection(int fd);
     void close_idle_connections();
+    void drain_outgoing(int budget_ms);
 };

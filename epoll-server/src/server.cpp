@@ -12,6 +12,47 @@
 #include <netinet/in.h>
 using namespace std;
 
+// 逐包日志用：payload 完全由对端控制，原样打印能让客户端伪造出与真实日志
+// 逐字节相同的行（含换行、终端转义）。规则：
+//   可打印 ASCII 原样；合法 UTF-8（U+00A0 以上）原样，中文日志才可读；
+//   控制字符与 C1 控制区（U+0080..U+009F，8 位终端里是转义序列引子）转成 \xNN。
+static string log_safe(const string& s, size_t limit = 64) {
+    string out;
+    out.reserve(limit + 3);
+    size_t i = 0, produced = 0;
+    while(i < s.size() && produced < limit) {
+        unsigned char ch = static_cast<unsigned char>(s[i]);
+
+        if(ch < 0x80) {
+            if(ch >= 0x20 && ch != 0x7F) {
+                out += static_cast<char>(ch);
+                ++produced; ++i;
+                continue;
+            }
+        } else {
+            size_t len = (ch & 0xE0) == 0xC0 ? 2 : (ch & 0xF0) == 0xE0 ? 3 : (ch & 0xF8) == 0xF0 ? 4 : 0;
+            // 0xC0/0xC1 是过长编码，0xC2 是 C1 控制区，都不放行
+            bool shareable = (len == 2) ? ch >= 0xC3 : len >= 3;
+            if(shareable && i + len <= s.size()) {
+                bool valid = true;
+                for(size_t k = 1; k < len; ++k)
+                    if((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) { valid = false; break; }
+                if(valid) {
+                    out.append(s, i, len);
+                    ++produced; i += len;
+                    continue;
+                }
+            }
+        }
+        char esc[8];
+        snprintf(esc, sizeof(esc), "\\x%02X", ch);
+        out += esc;
+        ++produced; ++i;
+    }
+    if(i < s.size()) out += "...";
+    return out;
+}
+
 int EpollServer::set_nonblocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
     if(flags == -1) return -1;
@@ -74,7 +115,25 @@ EpollServer::~EpollServer() {
 }
 
 void EpollServer::stop() { main_loop_.quit(); }
-void EpollServer::run()  { main_loop_.loop(); }
+
+void EpollServer::run() {
+    main_loop_.loop();
+    // 停机前给每条连接最多 200ms 把用户态发送缓冲排空。
+    // 不做这一步的话，signal -> quit -> 对象析构 会把 send_buf_ 里的数据直接丢掉
+    // （实测压 4000 帧后停机，客户端只收到 43.6%）。
+    drain_outgoing(200);
+}
+
+void EpollServer::drain_outgoing(int budget_ms) {
+    if(connections_.empty()) return;
+    const auto deadline = chrono::steady_clock::now() + chrono::milliseconds(budget_ms);
+    // 先取快照：drain 过程中连接可能关闭（handle_close 会 erase connections_）
+    vector<shared_ptr<Connection>> snapshot;
+    snapshot.reserve(connections_.size());
+    for(auto& kv : connections_) snapshot.push_back(kv.second);
+    for(auto& conn : snapshot)
+        conn->drain_until(deadline);
+}
 
 void EpollServer::remove_connection(int fd) {
     auto it = connections_.find(fd);
@@ -174,8 +233,10 @@ void EpollServer::handle_new_connection() {
         // 业务回调：只做查表与转发，具体处理由注入的 handler 决定
         auto conn = make_shared<Connection>(&main_loop_, UniqueFd{conn_fd},
             [this](int fd, const FrameCodec::ParsedMessage& msg) {
-                if(cfg_.verbose)  // 逐包日志由 --verbose 打开
-                    cout << "[Server 收包] FD=" << fd << " Payload=" << msg.payload << endl;
+                if(cfg_.verbose)  // 逐包日志由 --verbose 打开；payload 必须转义后再打印
+                    cout << "[Server 收包] FD=" << fd << " seq=" << msg.hdr.seq_id
+                         << " len=" << msg.payload.size()
+                         << " Payload=" << log_safe(msg.payload) << endl;
                 auto it = this->connections_.find(fd);
                 if(it != this->connections_.end())
                     this->handler_(*it->second, msg);

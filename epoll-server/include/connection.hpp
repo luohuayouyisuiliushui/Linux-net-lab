@@ -34,6 +34,8 @@ public:
     // 「排空后再关」不是独立入口：对端 FIN 时由 handle_read 置 close_after_flush_
     // 交给 EPOLLOUT 收尾（见 connection.cpp）。
     void force_close();
+    // 停机排空：只等 deadline 这么久，把 send_buf_ 里的数据尽量发给对端再 FIN。
+    void drain_until(chrono::steady_clock::time_point deadline);
 
 private:
     void handle_read();

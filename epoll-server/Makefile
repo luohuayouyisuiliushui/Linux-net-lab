@@ -73,7 +73,7 @@ $(SERVER_BIN): $(SERVER_OBJS)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) $^ -o $@ $(LDLIBS)
 
 $(CLIENT_BIN): $(CLIENT_SRC) $(HEADERS) | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) $< -o $@ $(LDLIBS)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(DEFINES) $(LDFLAGS) $< -o $@ $(LDLIBS)
 
 # 单元测试：纯逻辑，不需要启动服务端、不占端口
 unit: $(CLIENT_BIN)

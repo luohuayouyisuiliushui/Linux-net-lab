@@ -1,6 +1,7 @@
 #include "connection.hpp"
 #include <iostream>
 #include <sys/socket.h>
+#include <poll.h>
 #include <cerrno>
 #include <cstdio>    
 #include <utility>   
@@ -35,6 +36,18 @@ void Connection::connect_established() {
 void Connection::send_frame(const FrameCodec::Header& hdr, const string& payload) {
     if(closed_) return;
 
+    // 帧头长度以 payload 为准，不信任调用方填的 hdr.length：
+    // 两者不一致时会把「自己解析器都判非法的帧」发出去，对端按 header 里的
+    // length 等数据，帧边界直接错位（实测：hdr.length=3 + 2 字节 body）。
+    if(payload.size() > net::kMaxBodyLen) {
+        cerr << "[Connection] 请求发送 " << payload.size() << " 字节 body，超过协议上限 "
+             << net::kMaxBodyLen << "，拒绝并断开 FD=" << fd_.get() << endl;
+        handle_close();
+        return;
+    }
+    FrameCodec::Header hdr_out = hdr;
+    hdr_out.length = static_cast<uint16_t>(payload.size());
+
     // 高水位：对端只发不收时 send_buf_ 会一直涨，超过阈值判定为慢客户端，
     // 直接断开，避免单连接耗尽服务端内存。阈值来自 ServerConfig，0 表示关闭。
     const size_t framelen = FrameCodec::HEADER_SIZE + payload.size();
@@ -47,10 +60,29 @@ void Connection::send_frame(const FrameCodec::Header& hdr, const string& payload
 
     // 头与 body 直接进发送缓冲：不拼中间 packet 字符串，少一次分配与一次整包拷贝
     bool was_empty = send_buf_.empty();
-    send_buf_.append(FrameCodec::serialize_header(hdr));
+    send_buf_.append(FrameCodec::serialize_header(hdr_out));
     send_buf_.append(payload);
     if(was_empty)
         flush_send_buf();
+}
+
+void Connection::drain_until(chrono::steady_clock::time_point deadline) {
+    // 停机前把用户态发送缓冲排空：stop() 只是跳出 loop，缓冲里的数据会随对象销毁丢掉。
+    // 只等 deadline 这么久，对端停读时不会把退出流程挂住。
+    while(!closed_ && !send_buf_.empty()) {
+        auto now = chrono::steady_clock::now();
+        if(now >= deadline) break;
+        int ms = static_cast<int>(
+            chrono::duration_cast<chrono::milliseconds>(deadline - now).count());
+        if(ms > 10) ms = 10;
+        struct pollfd pfd{fd_.get(), POLLOUT, 0};
+        int r = ::poll(&pfd, 1, ms);
+        if(r < 0) { if(errno == EINTR) continue; break; }
+        if(r == 0) continue;              // 这一片没可写，回到循环再判 deadline
+        flush_send_buf();
+    }
+    if(!closed_ && send_buf_.empty())
+        ::shutdown(fd_.get(), SHUT_WR);   // 干净 FIN，而不是让对端看 RST
 }
 
 long Connection::idle_seconds() const {
@@ -87,8 +119,16 @@ void Connection::flush_send_buf() {
         }
     }
     if(!send_buf_.empty()) {
-        if(!channel_->is_writing())
+        if(!channel_->is_writing()) {
             channel_->enable_writing();
+            // epoll_ctl 失败（ENOMEM/ENOSPC 等）时内核不会给 EPOLLOUT，
+            // 这条连接会永远卡在"有数据发不出"的状态：静默降级不如直接断开。
+            if(!channel_->registered()) {
+                cerr << "[Connection] 挂 EPOLLOUT 失败，断开 FD=" << fd_.get() << endl;
+                handle_close();
+                return;
+            }
+        }
     } else {
         if(channel_->is_writing())
             channel_->disable_writing();

@@ -57,7 +57,7 @@ static const OptSpec kOpts[] = {
     {"high-water",   0,   Arg::Num,  "send_high_water", "单连接发送缓冲高水位（字节，0=关闭）", 0,       1UL << 30, &ServerConfig::send_high_water, nullptr},
     {"max-conn",     0,   Arg::Num,  "max_connections", "并发连接上限（0=不限制）",      0,       1000000,  &ServerConfig::max_connections, nullptr},
     {"idle-timeout", 0,   Arg::Num,  "idle_timeout",    "空闲连接超时（秒，0=关闭）",     0,       86400,    &ServerConfig::idle_timeout,   nullptr},
-    {"timer-tick",   0,   Arg::Num,  "timer_tick",      "空闲扫描周期（秒）",             1,       3600,     &ServerConfig::timer_tick,     nullptr},
+    {"timer-tick",   0,   Arg::Num,  "timer_tick",      "空闲扫描周期（秒，超时最多滞后一个周期）", 1,  3600,     &ServerConfig::timer_tick,     nullptr},
     {"verbose",      0,   Arg::Flag, "verbose",         "打印逐包日志",                 0,       0,        &ServerConfig::verbose,        nullptr},
     {"dump-config",  0,   Arg::Mode, nullptr,           "打印当前生效配置后退出（不启动服务）", 0,    0,        FieldRef{},                    act_dump},
     {"help",         'h', Arg::Mode, nullptr,           "显示本帮助",                   0,       0,        FieldRef{},                    act_help},
@@ -227,6 +227,16 @@ int main(int argc, char* argv[]) {
         return 2;
     }
 
+    // 高水位小于一帧时，每条连接发第一帧就会被判定为慢客户端断开（实测：发 1 帧即 EOF）。
+    // 这种配置只会让人以为"服务端随机断连"，启动前直接拦掉。
+    const unsigned long one_frame = FrameCodec::HEADER_SIZE + net::kMaxBodyLen;
+    if(cfg.send_high_water > 0 && cfg.send_high_water < one_frame) {
+        cerr << "错误: --high-water 必须为 0（关闭）或至少 " << one_frame
+             << "（一帧大小 = 8 字节头 + " << net::kMaxBodyLen << " 字节 body），收到 "
+             << cfg.send_high_water << "\n";
+        return 2;
+    }
+
     if(g_dump) {
         dump_config(cfg);
         return 0;
@@ -251,6 +261,8 @@ int main(int argc, char* argv[]) {
         sigaction(SIGTERM, &sa, nullptr);
 
         server.run();
+        // run() 返回后 server 马上析构，此时若再来一个信号，on_signal 会拿到野指针
+        g_server = nullptr;
         cout << "[Main] 已退出。" << endl;
     } catch (const exception& e) {
         cerr << "[Main] 服务器发生致命错误挂了: " << e.what() << endl;

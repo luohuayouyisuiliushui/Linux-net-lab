@@ -38,8 +38,8 @@
 │   ├── server.cpp
 │   └── main.cpp            唯一入口：命令行解析 + 信号处理
 ├── test/                 测试
-│   ├── test_client.cpp     C++ 客户端（seq / pipeline / concurrent / edge / unit）
-│   ├── test_client.py      Python 客户端（同四模式，逐字段校验）
+│   ├── test_client.cpp     C++ 客户端（ping / seq / pipeline / concurrent / edge / unit）
+│   ├── test_client.py      Python 客户端（seq / pipeline / concurrent / edge，逐字段校验）
 │   └── run_tests.sh        end-to-end 测试脚本
 ├── logs/                 运行日志（不入库）
 └── build/                构建产物（不入库）
@@ -134,7 +134,10 @@ make NET_MAX_BODY_LEN=4096
 | `NET_READ_BUF_SIZE` | 单次 `recv` 的栈缓冲大小 | 4096 |
 
 其余全部是运行期配置（`ServerConfig`，命令行填充，进程内只读），
-默认值集中在 `config.hpp` 的 `net::kDefault*`，用 `--help` 或 `--dump-config` 查看当前值。
+默认值集中在 `config.hpp` 的 `net::kDefault*`。
+
+选项表只有一份：`src/main.cpp` 的 `kOpts[]`。解析、`--help` 文案、`--dump-config`
+输出全部由它生成，默认值直接从 `ServerConfig` 的当前值读，加参数只改这一张表。
 
 ## 业务接入
 
@@ -146,10 +149,10 @@ make NET_MAX_BODY_LEN=4096
 using BusinessHandler = function<void(Connection&, const FrameCodec::ParsedMessage&)>;
 ```
 
-`main.cpp` 里注入具体实现：
+`main.cpp` 里注入具体实现（`cfg` 是 `ServerConfig`，由命令行填好后按值传入）：
 
 ```cpp
-EpollServer server(port, EchoHandler{}, backlog);
+EpollServer server(cfg, EchoHandler{});
 ```
 
 `EchoHandler` 在 `include/handlers.hpp`，只有一行：
@@ -160,7 +163,10 @@ void operator()(Connection& conn, const FrameCodec::ParsedMessage& msg) const {
 }
 ```
 
-换成广播、别的协议或 mock，都只改这一个 handler，`server.cpp` 不用动。
+换 handler 即可换回显策略、mock 或分发逻辑，`server.cpp` 不用动。
+**唯一的例外是新增帧类型**：合法 `type` 集合写死在 `FrameCodec::parse_header`
+（`framecodec.hpp`），新增 type 必须同时改 codec 与 `test_client` 的用例，
+否则新帧会被当非法帧断开。这是当前设计的真实边界，不是"只改 handler"。
 
 ## 过载保护
 
@@ -211,11 +217,13 @@ void operator()(Connection& conn, const FrameCodec::ParsedMessage& msg) const {
 服务端把逐包日志与生命周期事件写到 stdout/stderr，由 `make run` 或 `test/run_tests.sh` 重定向到 `logs/`：
 
 ```
-logs/server.log       正常输出（启动、收包、停机）
-logs/server.err.log   错误输出（非法帧、accept 失败等）
+logs/server.log       正常输出（启动、收包、停机、空闲回收）
+logs/server.err.log   错误输出（非法帧、accept 失败、高水位断开等）
 ```
 
-`NET_LOG_PER_PACKET=1` 时每包打印一行；默认关闭。单线程下同步 stdout 尤其致命——整个事件循环会被拖慢。
+逐包日志由 `--verbose` 打开，默认关闭。单线程下同步 stdout 会拖慢整个事件循环，
+压测时不要开：实测 `pipeline 500` 的吞吐从 670k req/s 掉到 390k req/s（-42%），
+`seq 300` 从 14.9k 掉到 13.3k，同时日志按包数线性增长。
 
 ## 已知问题
 

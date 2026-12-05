@@ -10,7 +10,6 @@ public:
     using ReadCallback = function<void()>;
     using WriteCallback = function<void()>;
     using CloseCallback = function<void()>;
-    using ErrorCallback = function<void()>;
 private:
     EventLoop* loop_;
     const int fd_;
@@ -22,7 +21,6 @@ private:
     ReadCallback read_cb_;
     WriteCallback write_cb_;
     CloseCallback close_cb_;
-    ErrorCallback error_cb_;
     // owner 的弱引用：handle_events 期间临时锁住 owner，防止回调里把 Channel 连同 owner 一起销毁
     weak_ptr<void> tie_;
 public:
@@ -37,7 +35,6 @@ public:
     void set_read_callback(ReadCallback cb) { read_cb_ = move(cb); }
     void set_write_callback(WriteCallback cb) { write_cb_ = move(cb); }
     void set_close_callback(CloseCallback cb) { close_cb_ = move(cb); }
-    void set_error_callback(ErrorCallback cb) { error_cb_ = move(cb); }
     bool is_writing() const { return events_ & EPOLLOUT;}
     bool is_none_event() const { return events_ == 0;}
     bool registered() const { return registered_; }

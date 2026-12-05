@@ -31,12 +31,14 @@ void EventLoop::handle_wakeup() {
 }
 
 void EventLoop::quit() {
-    // 可从信号处理函数里调用：只有 atomic store 和 write()，都是 async-signal-safe
+    // 可从信号处理函数里调用：这里只允许 atomic store 与 write()，
+    // 两者都是 async-signal-safe。不要在这里加 perror/printf/cerr——
+    // stdio 锁在信号上下文里可能死锁。
     stopping_.store(true);
     uint64_t one = 1;
+    // eventfd 计数溢出才会 EAGAIN，视为已唤醒即可，不报错
     ssize_t n = ::write(wakeup_fd_.get(), &one, sizeof(one));
-    if(n != sizeof(one) && errno != EAGAIN)
-        perror("eventfd write failed");
+    (void)n;
 }
 
 void EventLoop::loop() {
@@ -62,6 +64,8 @@ void EventLoop::loop() {
 void EventLoop::update_channel(Channel* channel) {
     int fd = channel->fd();
     if(channel->events() == 0) {
+        // 从未注册过的 fd 不必 DEL，省一次必然 ENOENT 的系统调用
+        if(!channel->registered()) return;
         if(epoll_ctl(epoll_fd_.get(), EPOLL_CTL_DEL, fd, nullptr) < 0 && errno != ENOENT)
             perror("epoll_ctl DEL failed");
         channel->set_registered(false);
@@ -70,25 +74,24 @@ void EventLoop::update_channel(Channel* channel) {
     struct epoll_event ev{};
     ev.events   = channel->events() | EPOLLET | EPOLLRDHUP;
     ev.data.ptr = channel;
-    if(epoll_ctl(epoll_fd_.get(), EPOLL_CTL_MOD, fd, &ev) < 0) {
-        if(errno == ENOENT) {
-            if(epoll_ctl(epoll_fd_.get(), EPOLL_CTL_ADD, fd, &ev) < 0) {
-                perror("epoll_ctl ADD failed");
-                channel->set_registered(false);
-                return;
-            }
-        } else {
-            perror("epoll_ctl MOD failed");
+
+    // registered_ 决定起始 op：新 fd 直接 ADD，避免先 MOD 吃一次 ENOENT。
+    // 两种回退都保留，防止标志与实际内核状态不同步（如上次 DEL 失败）。
+    int op = channel->registered() ? EPOLL_CTL_MOD : EPOLL_CTL_ADD;
+    if(epoll_ctl(epoll_fd_.get(), op, fd, &ev) < 0) {
+        const int first = errno;
+        if(op == EPOLL_CTL_MOD && first == ENOENT)       op = EPOLL_CTL_ADD;
+        else if(op == EPOLL_CTL_ADD && first == EEXIST)  op = EPOLL_CTL_MOD;
+        else {
+            perror(op == EPOLL_CTL_ADD ? "epoll_ctl ADD failed" : "epoll_ctl MOD failed");
+            channel->set_registered(false);
+            return;
+        }
+        if(epoll_ctl(epoll_fd_.get(), op, fd, &ev) < 0) {
+            perror(op == EPOLL_CTL_ADD ? "epoll_ctl ADD failed" : "epoll_ctl MOD failed");
             channel->set_registered(false);
             return;
         }
     }
     channel->set_registered(true);
-}
-
-void EventLoop::remove_channel(Channel* channel) {
-    if(epoll_ctl(epoll_fd_.get(), EPOLL_CTL_DEL, channel->fd(), nullptr) < 0
-       && errno != ENOENT && errno != EBADF)
-        perror("epoll_ctl DEL failed");
-    channel->set_registered(false);
 }

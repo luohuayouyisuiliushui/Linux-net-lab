@@ -114,5 +114,5 @@ help:
 	@echo "  NET_EVENTS_MAX    = $(NET_EVENTS_MAX)"
 	@echo "  NET_READ_BUF_SIZE = $(NET_READ_BUF_SIZE)"
 	@echo ""
-	@echo "运行期参数（不需要重编译，见 ./$(SERVER_BIN) --help）:"
-	@echo "  --port --backlog --high-water --max-conn --idle-timeout --timer-tick --verbose"
+	@echo "运行期参数（不需要重编译，默认值与说明由选项表自己生成，不在这里重复）:"
+	@echo "  ./$(SERVER_BIN) --help"

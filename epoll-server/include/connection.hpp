@@ -22,8 +22,6 @@ public:
 
     // 按给定帧头发一帧。业务层通过它发送任意数据，Connection 不假设业务语义。
     void send_frame(const FrameCodec::Header& hdr, const string& payload);
-    // 原样回显：沿用请求帧头，等价于 send_frame(msg.hdr, msg.payload)
-    void echo_message(const FrameCodec::ParsedMessage& msg);
 
     void connect_established();
     Channel* get_channel() { return channel_.get();}
@@ -31,17 +29,16 @@ public:
     int fd() const { return fd_.get(); }
     // 距上次读写的秒数，用于空闲连接超时判断
     long idle_seconds() const;
-    // 请求关闭：把发送缓冲排空后再断开，不丢数据（用于对端 FIN 的收尾）
-    void graceful_close();
     // 立即关闭：不等待发送缓冲排空。用于资源保护路径（空闲回收、超限驱逐），
     // 这类场景对端通常已停读，等排空等于永不关闭。
+    // 「排空后再关」不是独立入口：对端 FIN 时由 handle_read 置 close_after_flush_
+    // 交给 EPOLLOUT 收尾（见 connection.cpp）。
     void force_close();
 
 private:
     void handle_read();
     void handle_write();
     void handle_close();
-    void handle_error();
     void flush_send_buf();
     void touch() { last_active_ = chrono::steady_clock::now(); }
 

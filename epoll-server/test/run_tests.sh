@@ -51,6 +51,34 @@ run() {
     fi
 }
 
+# 命令行边界：选项表是解析 / --help / --dump-config 的唯一来源，这里防它退化
+expect_exit() {
+    want=$1; shift
+    "$@" >/dev/null 2>&1
+    got=$?
+    if [ "$got" -ne "$want" ]; then
+        echo "  FAIL: $* 期望 exit=$want 实得 $got" >&2
+        fail=1
+    else
+        echo "  ok: $* -> $got"
+    fi
+}
+
+echo "--- 命令行边界 ---"
+expect_exit 0 "$BIN" --help
+expect_exit 0 "$BIN" --version
+expect_exit 0 "$BIN" --port 2401 --dump-config
+expect_exit 0 "$BIN" --verbose --high-water 0 --idle-timeout 0 --dump-config
+expect_exit 2 "$BIN" --port 0
+expect_exit 2 "$BIN" --port abc
+expect_exit 2 "$BIN" --port 70000
+expect_exit 2 "$BIN" --port -5
+expect_exit 2 "$BIN" --max-conn 1000001
+expect_exit 2 "$BIN" --timer-tick 0
+expect_exit 2 "$BIN" --bogus
+expect_exit 2 "$BIN" --port
+expect_exit 2 "$BIN" 2222 128
+
 echo "--- C++ 客户端 ---"
 run "$CLIENT" 127.0.0.1 "$PORT" edge
 run "$CLIENT" 127.0.0.1 "$PORT" seq 300

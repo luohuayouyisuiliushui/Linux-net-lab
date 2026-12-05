@@ -41,7 +41,6 @@ private:
     void retrieve_all() { read_index_ = 0; write_index_ = 0; }
 
     char* begin_write() { return buffer_.data() + write_index_; }
-    char* begin() { return buffer_.data(); }
 
     void ensure_writable(size_t len) {
         if(writable_bytes() < len) make_space(len);
@@ -50,7 +49,7 @@ private:
         // 尾部不够时先看"尾部剩余 + 已被读掉的头部"能否容纳；能则把存活数据搬到 0 处
         if(writable_bytes() + read_index_ >= len) {
             size_t readable = readable_bytes();
-            copy(begin() + read_index_, begin() + write_index_, begin());
+            copy(buffer_.data() + read_index_, buffer_.data() + write_index_, buffer_.data());
             read_index_ = 0;
             write_index_ = readable;
         } else {

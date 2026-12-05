@@ -15,20 +15,11 @@ public:
     }
 };
 
-// 下面两个是"怎么接入新业务"的示例，未启用：
-//
-// 广播：需要访问全部连接，所以 handler 要持有连接表的访问方式。
-//   ⚠ 一旦 handler 在回调里关闭了「别的」连接，就触发了 PITFALLS 附录里那条
-//     data.ptr 裸指针隐患：同一次 epoll_wait 返回的批次里，后一个 Channel
-//     可能已被前面的事件销毁。写广播前必须先给 EventLoop 加活跃集合校验，
-//     否则就是 heap-use-after-free。
-//   class BroadcastHandler {
-//   public:
-//       explicit BroadcastHandler(function<void(const string&)> fanout) : fanout_(move(fanout)) {}
-//       void operator()(Connection& conn, const FrameCodec::ParsedMessage& msg) const {
-//           fanout_(FrameCodec::serialize_header(msg.hdr) + msg.payload);
-//       }
-//   ...
-//
-// 别的协议：handler 里自己判断 msg.hdr.type，分派到不同处理分支即可，
-// 不需要在 Server 的 accept 回调里加 if。
+// 接入新业务的唯一改动点就是换掉注入给 EpollServer 的这个 handler。
+// 两条边界，别为了"省事"把逻辑塞进 Server：
+//   1. 广播类 handler 若要在回调里关闭「别的」连接，先看 PITFALLS 里 data.ptr
+//      那条：同一次 epoll_wait 返回的批次里，后一个 Channel 可能已被前面的
+//      事件关闭析构。
+//   2. 新增帧类型不能只改 handler：合法 type 的判定写死在
+//      FrameCodec::parse_header（framecodec.hpp），要连 codec 与 test_client
+//      的用例一起改。这条见 README「协议」一节。

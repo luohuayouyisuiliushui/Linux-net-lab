@@ -21,7 +21,6 @@ public:
 
     void loop();
     void update_channel(Channel* channel);
-    void remove_channel(Channel* channel);
     void quit();
 
     // 延后释放：把对象析构推迟到本轮 epoll 事件全部派发完之后。

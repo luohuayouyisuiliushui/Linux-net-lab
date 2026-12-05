@@ -23,7 +23,6 @@ EpollServer::EpollServer(ServerConfig cfg, BusinessHandler handler)
 {
     if(!handler_)
         throw runtime_error("EpollServer 需要一个业务处理器，不能为空");
-    if(cfg_.backlog == 0) cfg_.backlog = 1;
 
     listen_fd_.reset(socket(AF_INET, SOCK_STREAM, 0));
     if(listen_fd_.get() < 0)
@@ -44,7 +43,8 @@ EpollServer::EpollServer(ServerConfig cfg, BusinessHandler handler)
     if(listen(listen_fd_.get(), static_cast<int>(cfg_.backlog)) < 0)
         throw runtime_error("listen call failed: " + string(strerror(errno)));
 
-    // 预留一个 fd：EMFILE 时腾出来完成一次 accept，避免 ET 模式下连接饥饿
+    // 预留一个空 fd：EMFILE 时先关掉它腾出槽位，把 accept 队列摘空，再重建
+    // （单条摘取会留下"已握手但永远没人 accept"的连接，见 handle_new_connection）
     idle_fd_ = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
 
     accept_channel_ = make_unique<Channel>(&main_loop_, listen_fd_.get());
@@ -79,10 +79,10 @@ void EpollServer::run()  { main_loop_.loop(); }
 void EpollServer::remove_connection(int fd) {
     auto it = connections_.find(fd);
     if(it == connections_.end()) return;
-    // 先摘 epoll，再把 shared_ptr 交给 loop 延后释放：
-    // 同批 epoll_wait 返回的事件里可能还有这条连接的 Channel*，
-    // 立即析构会让后续派发读到已释放内存。
-    main_loop_.remove_channel(it->second->get_channel());
+    // 不从 epoll 再摘一次：close_cb 只在 Connection::handle_close 里触发，
+    // 而 handle_close 已经先 disable_all 把 fd DEL 掉了。
+    // 把 shared_ptr 交给 loop 延后释放：同批 epoll_wait 返回的事件里可能还有
+    // 这条连接的 Channel*，立即析构会让后续派发读到已释放内存。
     main_loop_.retire(std::move(it->second));
     connections_.erase(it);
 
@@ -131,16 +131,21 @@ void EpollServer::handle_new_connection() {
             if(errno == EINTR) continue;
             if(errno == EAGAIN || errno == EWOULDBLOCK) return;
             if(errno == EMFILE || errno == ENFILE) {
-                // 关掉预留 fd 腾出描述符，重试一次 accept。
-                // 重试成功后必须立刻 close(conn_fd)：否则这条连接会占掉刚腾出的槽，
-                // open("/dev/null") 必然再次 EMFILE，预留 fd 就此永久丢失。
-                // 只把内核 accept 队列摘空，不接管这条连接（对端会立刻收到 RST/FIN）。
+                // 关掉预留 fd 腾出一个描述符，然后把内核 accept 队列摘空再重建预留 fd。
+                // 必须摘空而不是只摘一条：ET 模式下 listen fd 不会因为"队列还非空"
+                // 再次触发，只处理一条会让其余已三次握手的连接无限期挂在队列里
+                // （客户端 connect 成功，然后永远收不到任何响应）。
+                // 这里不接管这些连接：accept 到就 close，对端立刻收到 RST/FIN。
                 if(idle_fd_ >= 0) { ::close(idle_fd_); idle_fd_ = -1; }
-                int rejected = accept(listen_fd_.get(), nullptr, nullptr);
-                if(rejected >= 0) {
-                    ::close(rejected);
-                } else if(errno != EAGAIN && errno != EWOULDBLOCK) {
-                    perror("accept (EMFILE retry)");
+                while(true) {
+                    int rejected = accept(listen_fd_.get(), nullptr, nullptr);
+                    if(rejected < 0) {
+                        if(errno == EINTR) continue;
+                        if(errno != EAGAIN && errno != EWOULDBLOCK)
+                            perror("accept (EMFILE retry)");
+                        break;
+                    }
+                    ::close(rejected);   // 每轮用完即还，腾出的槽位供下一次 accept
                 }
                 idle_fd_ = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
                 if(idle_fd_ < 0)

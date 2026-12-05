@@ -1,5 +1,4 @@
 #include "connection.hpp"
-#include "eventloop.hpp"
 #include <iostream>
 #include <sys/socket.h>
 #include <cerrno>
@@ -15,7 +14,6 @@ Connection::Connection(EventLoop* loop, UniqueFd&& fd, MessageCallback msg_cb, C
     channel_->set_read_callback([this]() { this->handle_read(); });
     channel_->set_write_callback([this]() { this->handle_write(); });
     channel_->set_close_callback([this]() { this->handle_close(); });
-    channel_->set_error_callback([this]() { this->handle_error(); });
 }
 
 Connection::~Connection() {
@@ -36,29 +34,23 @@ void Connection::connect_established() {
 
 void Connection::send_frame(const FrameCodec::Header& hdr, const string& payload) {
     if(closed_) return;
-    auto guard = shared_from_this();
-    // hdr 已解析为主机序的字段，逐字段序列化回网络序
-    string packet = FrameCodec::serialize_header(hdr);
-    packet.append(payload);
 
     // 高水位：对端只发不收时 send_buf_ 会一直涨，超过阈值判定为慢客户端，
     // 直接断开，避免单连接耗尽服务端内存。阈值来自 ServerConfig，0 表示关闭。
-    if(send_high_water_ > 0 &&
-       send_buf_.readable_bytes() + packet.size() > send_high_water_) {
+    const size_t framelen = FrameCodec::HEADER_SIZE + payload.size();
+    if(send_high_water_ > 0 && send_buf_.readable_bytes() + framelen > send_high_water_) {
         cerr << "[Connection] 发送缓冲超过高水位 " << send_high_water_
              << " 字节，断开慢客户端 FD=" << fd_.get() << endl;
         handle_close();
         return;
     }
 
+    // 头与 body 直接进发送缓冲：不拼中间 packet 字符串，少一次分配与一次整包拷贝
     bool was_empty = send_buf_.empty();
-    send_buf_.append(packet);
+    send_buf_.append(FrameCodec::serialize_header(hdr));
+    send_buf_.append(payload);
     if(was_empty)
         flush_send_buf();
-}
-
-void Connection::echo_message(const FrameCodec::ParsedMessage& msg) {
-    send_frame(msg.hdr, msg.payload);
 }
 
 long Connection::idle_seconds() const {
@@ -66,21 +58,10 @@ long Connection::idle_seconds() const {
     return chrono::duration_cast<chrono::seconds>(now - last_active_).count();
 }
 
-void Connection::graceful_close() {
-    if(closed_) return;
-    // 还有数据没发完就先标记，等 EPOLLOUT 排空后再真正关闭
-    if(!send_buf_.empty()) {
-        close_after_flush_ = true;
-        if(!channel_->is_writing()) channel_->enable_writing();
-        return;
-    }
-    handle_close();
-}
-
 void Connection::force_close() {
-    // 与 graceful_close 的区别：这里不关心 send_buf_ 是否为空。
-    // 对端停读时接收窗口为 0，内核发送队列排不空，EPOLLOUT 永远不会就绪，
-    // 走 graceful 路径只会把关闭无限期推迟。资源保护路径必须立即收尾：
+    // 与"排空后再关"（对端 FIN 时走的 close_after_flush_ 路径）的区别：
+    // 这里不关心 send_buf_ 是否为空。对端停读时接收窗口为 0，内核发送队列排不空，
+    // EPOLLOUT 永远不会就绪，等排空等于把关闭无限期推迟。资源保护路径必须立即收尾：
     // 内核随后会对未发完的数据发 RST，对端立刻感知终止。
     handle_close();
 }
@@ -166,7 +147,8 @@ void Connection::handle_read() {
 }
 
 void Connection::handle_write() {
-    auto guard = shared_from_this();
+    // 不在这里锁 shared_from_this：本函数只由 Channel::handle_events 派发，
+    // 那里已经持有 owner 的弱引用锁，回调全程对象不会析构。
     flush_send_buf();
 }
 
@@ -180,8 +162,4 @@ void Connection::handle_close() {
         close_cb_ = nullptr;
         cb(fd_.get());
     }
-}
-
-void Connection::handle_error() {
-    handle_close();
 }

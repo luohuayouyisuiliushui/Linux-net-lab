@@ -5,45 +5,72 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <csignal>
 #include <getopt.h>
+#include <string>
+#include <vector>
+#include <variant>
+#include <algorithm>
 using namespace std;
 
-// 仅长选项的编号：避开 char 取值区间，避免与短选项冲突
-enum {
-    OPT_HIGH_WATER = 1000,
-    OPT_MAX_CONN,
-    OPT_IDLE_TIMEOUT,
-    OPT_TIMER_TICK,
-    OPT_VERBOSE,
-    OPT_DUMP_CONFIG
+// ============================================================================
+// 选项表：解析、--help、--dump-config 三者都从这一张表生成。
+// 加一个选项只改表，不用动 switch、帮助文案和打印配置。
+// ============================================================================
+
+// 指向 ServerConfig 数值字段的成员指针（三种宽度 + bool 开关）
+using FieldRef = variant<uint16_t ServerConfig::*,
+                         size_t   ServerConfig::*,
+                         int      ServerConfig::*,
+                         bool     ServerConfig::*>;
+
+enum class Arg : uint8_t {
+    Num,    // 需要参数，按 lo..hi 校验
+    Flag,   // 无参数，把 bool 字段置 true
+    Mode    // 无参数，执行一个动作（help / version / dump-config）
 };
 
-static void usage(const char* prog) {
-    const ServerConfig d;   // 默认值直接来自 ServerConfig，帮助里显示的就是真值
-    printf("用法: %s [选项]\n", prog);
-    printf("  -p, --port <n>          监听端口 1~65535（默认 %u）\n",
-           static_cast<unsigned>(d.port));
-    printf("  -b, --backlog <n>       listen 队列长度 1~65535（默认 %zu）\n", d.backlog);
-    printf("      --high-water <n>    单连接发送缓冲高水位，0=关闭（默认 %zu）\n",
-           d.send_high_water);
-    printf("      --max-conn <n>      并发连接上限，0=不限制（默认 %zu）\n", d.max_connections);
-    printf("      --idle-timeout <n>  空闲连接超时秒数，0=关闭（默认 %d）\n", d.idle_timeout);
-    printf("      --timer-tick <n>    空闲扫描周期秒数，必须 >=1（默认 %d）\n", d.timer_tick);
-    printf("      --verbose           打印逐包日志\n");
-    printf("      --dump-config       打印当前生效配置后退出（不启动服务）\n");
-    printf("  -h, --help              显示本帮助\n");
-    printf("  -v, --version           显示版本\n");
-    printf("\n编译期常量只有三个，改它们才需要重编译：\n");
-    printf("  NET_MAX_BODY_LEN(%zu) / NET_EVENTS_MAX(%zu) / NET_READ_BUF_SIZE(%zu)\n",
-           net::kMaxBodyLen, net::kEventsMax, net::kReadBufSize);
-    printf("  覆盖方式: make NET_MAX_BODY_LEN=4096，或写进 config.local.mk 后 make\n");
-}
+struct OptSpec {
+    const char* name;        // 长选项名
+    char        sn;          // 短选项字符，0 = 无
+    Arg         arg;
+    const char* dump_name;   // --dump-config 里的字段名；nullptr = 不进配置输出
+    const char* help;
+    unsigned long lo, hi;    // 仅 Arg::Num 有效
+    FieldRef    field;       // 仅 Num / Flag 有效
+    void      (*act)();      // 仅 Mode 有效
+};
 
-static void version(const char* prog) { printf("%s %s\n", prog, net::kVersion); }
+static bool        g_dump  = false;
+static const char* g_prog  = "";
 
-// 整串必须被消费完且落在 [lo, hi]；拒绝 "12abc"、"-5"、溢出
+static void usage(const char* prog);
+
+static void act_dump()    { g_dump = true; }
+static void act_help()    { usage(g_prog); exit(0); }
+static void act_version() { printf("%s %s\n", g_prog, net::kVersion); exit(0); }
+
+static const OptSpec kOpts[] = {
+    {"port",         'p', Arg::Num,  "port",            "监听端口",                    1,       65535,    &ServerConfig::port,           nullptr},
+    {"backlog",      'b', Arg::Num,  "backlog",         "listen 队列长度",              1,       65535,    &ServerConfig::backlog,        nullptr},
+    {"high-water",   0,   Arg::Num,  "send_high_water", "单连接发送缓冲高水位（字节，0=关闭）", 0,       1UL << 30, &ServerConfig::send_high_water, nullptr},
+    {"max-conn",     0,   Arg::Num,  "max_connections", "并发连接上限（0=不限制）",      0,       1000000,  &ServerConfig::max_connections, nullptr},
+    {"idle-timeout", 0,   Arg::Num,  "idle_timeout",    "空闲连接超时（秒，0=关闭）",     0,       86400,    &ServerConfig::idle_timeout,   nullptr},
+    {"timer-tick",   0,   Arg::Num,  "timer_tick",      "空闲扫描周期（秒）",             1,       3600,     &ServerConfig::timer_tick,     nullptr},
+    {"verbose",      0,   Arg::Flag, "verbose",         "打印逐包日志",                 0,       0,        &ServerConfig::verbose,        nullptr},
+    {"dump-config",  0,   Arg::Mode, nullptr,           "打印当前生效配置后退出（不启动服务）", 0,    0,        FieldRef{},                    act_dump},
+    {"help",         'h', Arg::Mode, nullptr,           "显示本帮助",                   0,       0,        FieldRef{},                    act_help},
+    {"version",      'v', Arg::Mode, nullptr,           "显示版本",                     0,       0,        FieldRef{},                    act_version},
+};
+
+static constexpr size_t kOptCount = sizeof(kOpts) / sizeof(kOpts[0]);
+
+// 整串必须被消费完且落在 [lo, hi]；只收纯数字，拒绝 "12abc"、"-5"、" 22"、"+22"、溢出
 static bool parse_num(const char* text, unsigned long low, unsigned long high, unsigned long& out) {
+    if(!text || !*text) return false;
+    for(const char* p = text; *p; ++p)
+        if(*p < '0' || *p > '9') return false;
     errno = 0;
     char* end = nullptr;
     unsigned long v = strtoul(text, &end, 10);
@@ -52,20 +79,99 @@ static bool parse_num(const char* text, unsigned long low, unsigned long high, u
     return true;
 }
 
+static unsigned long field_get(const ServerConfig& cfg, const FieldRef& f) {
+    return visit([&cfg](auto m) -> unsigned long { return static_cast<unsigned long>(cfg.*m); }, f);
+}
+
+static void field_set(ServerConfig& cfg, const FieldRef& f, unsigned long v) {
+    visit([&cfg, v](auto m) { cfg.*m = static_cast<remove_reference_t<decltype(cfg.*m)>>(v); }, f);
+}
+
+static bool field_is_bool(const FieldRef& f) {
+    return holds_alternative<bool ServerConfig::*>(f);
+}
+
+// 长选项的 val：有短选项就用短字符，否则用 1000+下标；两种都从同一张表查回来
+static vector<struct option> build_long_opts() {
+    vector<struct option> out;
+    out.reserve(kOptCount + 1);
+    for(size_t i = 0; i < kOptCount; ++i)
+        out.push_back({kOpts[i].name,
+                       kOpts[i].arg == Arg::Num ? required_argument : no_argument,
+                       nullptr,
+                       kOpts[i].sn ? static_cast<int>(kOpts[i].sn)
+                                   : 1000 + static_cast<int>(i)});
+    out.push_back({nullptr, 0, nullptr, 0});
+    return out;
+}
+
+static string build_short_opts() {
+    string out;
+    for(const auto& o : kOpts) {
+        if(!o.sn) continue;
+        out += o.sn;
+        if(o.arg == Arg::Num) out += ':';
+    }
+    return out;
+}
+
+static const OptSpec* spec_by_val(int c) {
+    for(size_t i = 0; i < kOptCount; ++i) {
+        int v = kOpts[i].sn ? static_cast<int>(kOpts[i].sn) : 1000 + static_cast<int>(i);
+        if(v == c) return &kOpts[i];
+    }
+    return nullptr;
+}
+
+// 左列只有 ASCII（选项名由本文件的表决定），按字节数算列宽即可
+static void usage(const char* prog) {
+    const ServerConfig d;   // 默认值直接来自 ServerConfig，帮助里显示的就是真值
+    const size_t kNarrow = 26;
+
+    printf("用法: %s [选项]\n", prog);
+    for(const auto& o : kOpts) {
+        string left = "  ";
+        if(o.sn) { left += '-'; left += o.sn; left += ", "; }
+        else     { left += "    "; }
+        left += "--";
+        left += o.name;
+        if(o.arg == Arg::Num) left += " <n>";
+
+        string right = o.help;
+        if(o.arg == Arg::Num) {
+            char def[64];
+            snprintf(def, sizeof(def), "（默认 %lu）", field_get(d, o.field));
+            right += def;
+        }
+        size_t lw = left.size();
+        printf("%s%s%s\n", left.c_str(),
+               string(lw < kNarrow ? kNarrow - lw : 1, ' ').c_str(), right.c_str());
+    }
+    printf("\n编译期常量只有三个，改它们才需要重编译：\n");
+    printf("  NET_MAX_BODY_LEN(%zu) / NET_EVENTS_MAX(%zu) / NET_READ_BUF_SIZE(%zu)\n",
+           net::kMaxBodyLen, net::kEventsMax, net::kReadBufSize);
+    printf("  覆盖方式: make NET_MAX_BODY_LEN=4096，或写进 config.local.mk 后 make\n");
+}
+
 static void dump_config(const ServerConfig& cfg) {
-    printf("# 运行期配置（命令行可覆盖）\n");
-    printf("port            = %u\n", static_cast<unsigned>(cfg.port));
-    printf("backlog         = %zu\n", cfg.backlog);
-    printf("send_high_water = %zu   (0 = 关闭)\n", cfg.send_high_water);
-    printf("max_connections = %zu   (0 = 不限制)\n", cfg.max_connections);
-    printf("idle_timeout    = %d   (秒，0 = 关闭)\n", cfg.idle_timeout);
-    printf("timer_tick      = %d   (秒)\n", cfg.timer_tick);
-    printf("verbose         = %s\n", cfg.verbose ? "true" : "false");
+    size_t w = 0;
+    for(const auto& o : kOpts)
+        if(o.dump_name) w = max(w, strlen(o.dump_name));
+
+    printf("# 运行期配置（命令行可覆盖；取值含义与 0 的语义见 --help）\n");
+    for(const auto& o : kOpts) {
+        if(!o.dump_name) continue;
+        if(field_is_bool(o.field))
+            printf("%-*s = %s\n", static_cast<int>(w), o.dump_name,
+                   field_get(cfg, o.field) ? "true" : "false");
+        else
+            printf("%-*s = %lu\n", static_cast<int>(w), o.dump_name, field_get(cfg, o.field));
+    }
     printf("# 编译期常量（需要重编译才能改）\n");
-    printf("kMaxBodyLen     = %zu\n", net::kMaxBodyLen);
-    printf("kEventsMax      = %zu\n", net::kEventsMax);
-    printf("kReadBufSize    = %zu\n", net::kReadBufSize);
-    printf("kBufferInitSize = %zu\n", net::kBufferInitSize);
+    printf("%-*s = %zu\n", static_cast<int>(w), "kMaxBodyLen",     net::kMaxBodyLen);
+    printf("%-*s = %zu\n", static_cast<int>(w), "kEventsMax",      net::kEventsMax);
+    printf("%-*s = %zu\n", static_cast<int>(w), "kReadBufSize",    net::kReadBufSize);
+    printf("%-*s = %zu\n", static_cast<int>(w), "kBufferInitSize", net::kBufferInitSize);
 }
 
 static EpollServer* g_server = nullptr;
@@ -74,91 +180,45 @@ static void on_signal(int) { if(g_server) g_server->stop(); }
 
 int main(int argc, char* argv[]) {
     ServerConfig cfg;
-    bool dump = false;
+    g_prog = argv[0];
 
-    static const struct option long_opts[] = {
-        {"port",         required_argument, nullptr, 'p'},
-        {"backlog",      required_argument, nullptr, 'b'},
-        {"high-water",   required_argument, nullptr, OPT_HIGH_WATER},
-        {"max-conn",     required_argument, nullptr, OPT_MAX_CONN},
-        {"idle-timeout", required_argument, nullptr, OPT_IDLE_TIMEOUT},
-        {"timer-tick",   required_argument, nullptr, OPT_TIMER_TICK},
-        {"verbose",      no_argument,       nullptr, OPT_VERBOSE},
-        {"dump-config",  no_argument,       nullptr, OPT_DUMP_CONFIG},
-        {"help",         no_argument,       nullptr, 'h'},
-        {"version",      no_argument,       nullptr, 'v'},
-        {nullptr,   0,                  nullptr,  0 }
-    };
+    // 前导 ':' 让缺参数返回 ':'（而不是 '?'），这样缺参数与未知选项能分开报
+    const string short_opts = ":" + build_short_opts();
+    vector<struct option> long_opts = build_long_opts();
 
     opterr = 0;   // 关掉 getopt 自带报错，统一中文输出
     int c = 0;
-    while((c = getopt_long(argc, argv, "p:b:hv", long_opts, nullptr)) != -1) {
-        unsigned long v = 0;
-        switch(c) {
-        case 'p':
-            if(!parse_num(optarg, 1, 65535, v)) {
-                cerr << "错误: --port 必须是 1~65535 的整数，收到 \"" << optarg << "\"\n";
-                return 2;
-            }
-            cfg.port = static_cast<uint16_t>(v);
-            break;
-        case 'b':
-            if(!parse_num(optarg, 1, 65535, v)) {
-                cerr << "错误: --backlog 必须是 1~65535 的整数，收到 \"" << optarg << "\"\n";
-                return 2;
-            }
-            cfg.backlog = static_cast<size_t>(v);
-            break;
-        case OPT_HIGH_WATER:
-            if(!parse_num(optarg, 0, 1UL << 30, v)) {
-                cerr << "错误: --high-water 必须是 0~1073741824 的整数（0=关闭），收到 \""
-                     << optarg << "\"\n";
-                return 2;
-            }
-            cfg.send_high_water = static_cast<size_t>(v);
-            break;
-        case OPT_MAX_CONN:
-            if(!parse_num(optarg, 0, 1000000, v)) {
-                cerr << "错误: --max-conn 必须是 0~1000000 的整数（0=不限制），收到 \""
-                     << optarg << "\"\n";
-                return 2;
-            }
-            cfg.max_connections = static_cast<size_t>(v);
-            break;
-        case OPT_IDLE_TIMEOUT:
-            if(!parse_num(optarg, 0, 86400, v)) {
-                cerr << "错误: --idle-timeout 必须是 0~86400 的秒数（0=关闭），收到 \""
-                     << optarg << "\"\n";
-                return 2;
-            }
-            cfg.idle_timeout = static_cast<int>(v);
-            break;
-        case OPT_TIMER_TICK:
-            if(!parse_num(optarg, 1, 3600, v)) {
-                cerr << "错误: --timer-tick 必须是 1~3600 的秒数，收到 \"" << optarg << "\"\n";
-                return 2;
-            }
-            cfg.timer_tick = static_cast<int>(v);
-            break;
-        case OPT_VERBOSE:
-            cfg.verbose = true;
-            break;
-        case OPT_DUMP_CONFIG:
-            dump = true;
-            break;
-        case 'h':
-            usage(argv[0]);
-            return 0;
-        case 'v':
-            version(argv[0]);
-            return 0;
-        default:   // 未知选项或缺参数
-            if(optopt)
-                cerr << "错误: 选项 -" << static_cast<char>(optopt) << " 缺少参数或无效\n";
-            else
-                cerr << "错误: 无法识别的选项\n";
-            usage(argv[0]);
+    while((c = getopt_long(argc, argv, short_opts.c_str(), long_opts.data(), nullptr)) != -1) {
+        if(c == ':') {
+            // 长选项缺参数时 optopt 是 1000+下标，直接转 char 会打出乱码，
+            // 所以报命令行里的原始 token 而不是 optopt
+            cerr << "错误: 选项 " << ((optind > 0) ? argv[optind - 1] : argv[0])
+                 << " 缺少参数\n";
             return 2;
+        }
+        const OptSpec* spec = spec_by_val(c);
+        if(!spec) {
+            const char* bad = (optind > 1) ? argv[optind - 1] : argv[0];
+            cerr << "错误: 无法识别的选项 \"" << bad << "\"（--help 查看支持项）\n";
+            return 2;
+        }
+        switch(spec->arg) {
+        case Arg::Num: {
+            unsigned long v = 0;
+            if(!parse_num(optarg, spec->lo, spec->hi, v)) {
+                cerr << "错误: --" << spec->name << " 必须是 " << spec->lo << "~"
+                     << spec->hi << " 的整数，收到 \"" << (optarg ? optarg : "") << "\"\n";
+                return 2;
+            }
+            field_set(cfg, spec->field, v);
+            break;
+        }
+        case Arg::Flag:
+            field_set(cfg, spec->field, 1);
+            break;
+        case Arg::Mode:
+            if(spec->act) spec->act();   // help / version 在这里直接退出
+            break;
         }
     }
     if(optind < argc) {
@@ -167,13 +227,7 @@ int main(int argc, char* argv[]) {
         return 2;
     }
 
-    // 交叉校验：只有一条，其余已在 parse_num 里逐项卡过范围
-    if(cfg.idle_timeout > 0 && cfg.timer_tick <= 0) {
-        cerr << "错误: 启用空闲回收（--idle-timeout>0）时 --timer-tick 必须 > 0\n";
-        return 2;
-    }
-
-    if(dump) {
+    if(g_dump) {
         dump_config(cfg);
         return 0;
     }

@@ -32,14 +32,13 @@ void Channel::handle_events() {
     auto guard = tie_.lock();
 
     // 出错/挂断时缓冲区可能还有残留数据：优先交给读回调处理干净，
-    // 由它读到错误或 0 之后再收尾。直接 close_cb 会丢掉数据并向对端发 RST。
-    // 没有 read_cb 的 Channel（如 wakeup fd）才直接走 error/close。
+    // 由它读到错误或 0 之后再收尾。直接 close 会丢掉数据并向对端发 RST。
+    // 没有 read_cb 的 Channel（如 wakeup fd）才是直接收尾。
     if(revents_ & (EPOLLERR | EPOLLIN | EPOLLRDHUP | EPOLLHUP)) {
         if(read_cb_) {
             read_cb_();
         } else if(revents_ & (EPOLLERR | EPOLLRDHUP | EPOLLHUP)) {
-            if(error_cb_) error_cb_();
-            else if(close_cb_) close_cb_();
+            if(close_cb_) close_cb_();
             return;
         }
     }

@@ -145,8 +145,8 @@ make NET_MAX_BODY_LEN=4096
 收到完整一帧后调用注入的 `BusinessHandler`：
 
 ```cpp
-// include/server.hpp
-using BusinessHandler = function<void(Connection&, const FrameCodec::ParsedMessage&)>;
+// include/server.hpp（网络层类型都在 namespace net 里）
+using BusinessHandler = std::function<void(Connection&, const FrameCodec::ParsedMessage&)>;
 ```
 
 `main.cpp` 里注入具体实现（`cfg` 是 `ServerConfig`，由命令行填好后按值传入）：

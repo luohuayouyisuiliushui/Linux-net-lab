@@ -21,6 +21,10 @@ CPPFLAGS += -Iinclude
 LDFLAGS  ?=
 LDLIBS   += -pthread
 
+# 头文件依赖自动生成（.d 文件）：改一个头只重编真正包含它的 TU。
+# 单独成变量而不是塞进 CXXFLAGS：make asan 会整体覆盖 CXXFLAGS，依赖信息不能跟着丢。
+DEPFLAGS := -MMD -MP
+
 BUILD_DIR := build
 SRC_DIR   := src
 INC_DIR   := include
@@ -66,8 +70,9 @@ client: $(CLIENT_BIN)
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/%.o: $(SRC_DIR)/%.cpp $(HEADERS) | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(DEFINES) -c $< -o $@
+# 依赖来自 .d 文件（DEPFLAGS），不再把所有头都列为前置条件
+$(BUILD_DIR)/%.o: $(SRC_DIR)/%.cpp | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(DEFINES) $(DEPFLAGS) -c $< -o $@
 
 $(SERVER_BIN): $(SERVER_OBJS)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) $^ -o $@ $(LDLIBS)
@@ -99,6 +104,9 @@ test: all unit
 
 clean:
 	rm -rf $(BUILD_DIR) build-asan
+
+# 放最后：.d 文件在第一次编译后才有，-include 对不存在的文件不报错
+-include $(SERVER_OBJS:.o=.d)
 
 help:
 	@echo "make                  编译服务端与测试客户端"

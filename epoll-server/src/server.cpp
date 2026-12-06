@@ -1,25 +1,30 @@
 #include "server.hpp"
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
 #include <iostream>
 #include <stdexcept>
-#include <cstring>
-#include <cstdio>
-#include <cerrno>
-#include <unistd.h>
-#include <fcntl.h>
+#include <string>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/timerfd.h>
 #include <netinet/in.h>
-using namespace std;
+#include <unistd.h>
+#include <vector>
+
+namespace net {
 
 // 逐包日志用：payload 完全由对端控制，原样打印能让客户端伪造出与真实日志
 // 逐字节相同的行（含换行、终端转义）。规则：
 //   可打印 ASCII 原样；合法 UTF-8（U+00A0 以上）原样，中文日志才可读；
 //   控制字符与 C1 控制区（U+0080..U+009F，8 位终端里是转义序列引子）转成 \xNN。
-static string log_safe(const string& s, size_t limit = 64) {
-    string out;
+static std::string log_safe(const std::string& s, std::size_t limit = 64) {
+    std::string out;
     out.reserve(limit + 3);
-    size_t i = 0, produced = 0;
+    std::size_t i = 0, produced = 0;
     while(i < s.size() && produced < limit) {
         unsigned char ch = static_cast<unsigned char>(s[i]);
 
@@ -30,12 +35,12 @@ static string log_safe(const string& s, size_t limit = 64) {
                 continue;
             }
         } else {
-            size_t len = (ch & 0xE0) == 0xC0 ? 2 : (ch & 0xF0) == 0xE0 ? 3 : (ch & 0xF8) == 0xF0 ? 4 : 0;
+            std::size_t len = (ch & 0xE0) == 0xC0 ? 2 : (ch & 0xF0) == 0xE0 ? 3 : (ch & 0xF8) == 0xF0 ? 4 : 0;
             // 0xC0/0xC1 是过长编码，0xC2 是 C1 控制区，都不放行
             bool shareable = (len == 2) ? ch >= 0xC3 : len >= 3;
             if(shareable && i + len <= s.size()) {
                 bool valid = true;
-                for(size_t k = 1; k < len; ++k)
+                for(std::size_t k = 1; k < len; ++k)
                     if((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) { valid = false; break; }
                 if(valid) {
                     out.append(s, i, len);
@@ -45,7 +50,7 @@ static string log_safe(const string& s, size_t limit = 64) {
             }
         }
         char esc[8];
-        snprintf(esc, sizeof(esc), "\\x%02X", ch);
+        std::snprintf(esc, sizeof(esc), "\\x%02X", ch);
         out += esc;
         ++produced; ++i;
     }
@@ -53,23 +58,15 @@ static string log_safe(const string& s, size_t limit = 64) {
     return out;
 }
 
-int EpollServer::set_nonblocking(int fd) {
-    int flags = fcntl(fd, F_GETFL, 0);
-    if(flags == -1) return -1;
-    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-}
-
 EpollServer::EpollServer(ServerConfig cfg, BusinessHandler handler)
-    : cfg_(move(cfg)), handler_(move(handler))
+    : cfg_(std::move(cfg)), handler_(std::move(handler))
 {
     if(!handler_)
-        throw runtime_error("EpollServer 需要一个业务处理器，不能为空");
+        throw std::runtime_error("EpollServer 需要一个业务处理器，不能为空");
 
-    listen_fd_.reset(socket(AF_INET, SOCK_STREAM, 0));
+    listen_fd_.reset(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
     if(listen_fd_.get() < 0)
-        throw runtime_error("socket call failed: " + string(strerror(errno)));
-    if(set_nonblocking(listen_fd_.get()) < 0)
-        throw runtime_error("set nonblocking failed: " + string(strerror(errno)));
+        throw std::runtime_error("socket call failed: " + std::string(std::strerror(errno)));
 
     struct sockaddr_in addr{};
     addr.sin_family      = AF_INET;
@@ -77,41 +74,46 @@ EpollServer::EpollServer(ServerConfig cfg, BusinessHandler handler)
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
 
     int opt = 1;
-    if(setsockopt(listen_fd_.get(), SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0)
-        throw runtime_error("setsockopt failed: " + string(strerror(errno)));
-    if(bind(listen_fd_.get(), reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0)
-        throw runtime_error("bind call failed: " + string(strerror(errno)));
-    if(listen(listen_fd_.get(), static_cast<int>(cfg_.backlog)) < 0)
-        throw runtime_error("listen call failed: " + string(strerror(errno)));
+    if(::setsockopt(listen_fd_.get(), SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0)
+        throw std::runtime_error("setsockopt failed: " + std::string(std::strerror(errno)));
+    if(::bind(listen_fd_.get(), reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0)
+        throw std::runtime_error("bind call failed: " + std::string(std::strerror(errno)));
+    if(::listen(listen_fd_.get(), static_cast<int>(cfg_.backlog)) < 0)
+        throw std::runtime_error("listen call failed: " + std::string(std::strerror(errno)));
 
     // 预留一个空 fd：EMFILE 时先关掉它腾出槽位，把 accept 队列摘空，再重建
     // （单条摘取会留下"已握手但永远没人 accept"的连接，见 handle_new_connection）
-    idle_fd_ = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    idle_fd_.reset(::open("/dev/null", O_RDONLY | O_CLOEXEC));
+    if(idle_fd_.get() < 0)
+        throw std::runtime_error("预留 fd 打开失败: " + std::string(std::strerror(errno)));
 
-    accept_channel_ = make_unique<Channel>(&main_loop_, listen_fd_.get());
+    accept_channel_ = std::make_unique<Channel>(&main_loop_, listen_fd_.get());
     accept_channel_->set_read_callback([this]() { this->handle_new_connection(); });
     accept_channel_->enable_reading();
+    if(!accept_channel_->registered())
+        throw std::runtime_error("listen fd 注册进 epoll 失败: " + std::string(std::strerror(errno)));
 
     // 周期定时器：只做一件事——把长时间没有读写的连接关掉
     if(cfg_.idle_timeout > 0) {
-        timer_fd_.reset(timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
+        timer_fd_.reset(::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
         if(timer_fd_.get() < 0)
-            throw runtime_error("timerfd_create failed: " + string(strerror(errno)));
+            throw std::runtime_error("timerfd_create failed: " + std::string(std::strerror(errno)));
         struct itimerspec spec{};
         spec.it_interval.tv_sec = cfg_.timer_tick;
         spec.it_value.tv_sec    = cfg_.timer_tick;
-        if(timerfd_settime(timer_fd_.get(), 0, &spec, nullptr) < 0)
-            throw runtime_error("timerfd_settime failed: " + string(strerror(errno)));
+        if(::timerfd_settime(timer_fd_.get(), 0, &spec, nullptr) < 0)
+            throw std::runtime_error("timerfd_settime failed: " + std::string(std::strerror(errno)));
 
-        timer_channel_ = make_unique<Channel>(&main_loop_, timer_fd_.get());
+        timer_channel_ = std::make_unique<Channel>(&main_loop_, timer_fd_.get());
         timer_channel_->set_read_callback([this]() { this->handle_timer(); });
         timer_channel_->enable_reading();
+        if(!timer_channel_->registered())
+            throw std::runtime_error("timerfd 注册进 epoll 失败: " + std::string(std::strerror(errno)));
     }
 }
 
 EpollServer::~EpollServer() {
     stop();
-    if(idle_fd_ >= 0) ::close(idle_fd_);
 }
 
 void EpollServer::stop() { main_loop_.quit(); }
@@ -126,9 +128,9 @@ void EpollServer::run() {
 
 void EpollServer::drain_outgoing(int budget_ms) {
     if(connections_.empty()) return;
-    const auto deadline = chrono::steady_clock::now() + chrono::milliseconds(budget_ms);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(budget_ms);
     // 先取快照：drain 过程中连接可能关闭（handle_close 会 erase connections_）
-    vector<shared_ptr<Connection>> snapshot;
+    std::vector<std::shared_ptr<Connection>> snapshot;
     snapshot.reserve(connections_.size());
     for(auto& kv : connections_) snapshot.push_back(kv.second);
     for(auto& conn : snapshot)
@@ -146,19 +148,20 @@ void EpollServer::remove_connection(int fd) {
     connections_.erase(it);
 
     // 懒重建预留 fd：EMFILE 期间腾出的槽位可能到连接释放时才空出来
-    if(idle_fd_ < 0) {
-        idle_fd_ = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
-        if(idle_fd_ < 0)
-            cerr << "[Server] 警告: 预留 fd 重建失败（" << strerror(errno) << "）" << endl;
+    if(idle_fd_.get() < 0) {
+        idle_fd_.reset(::open("/dev/null", O_RDONLY | O_CLOEXEC));
+        if(idle_fd_.get() < 0)
+            std::cerr << "[Server] 警告: 预留 fd 重建失败（" << std::strerror(errno) << "）" << std::endl;
     }
 }
 
 void EpollServer::handle_timer() {
-    // timerfd 在 ET 模式下必须把累计计数读干净，否则会反复触发
+    // timerfd 在 ET 模式下必须把累计计数读干净，否则会反复触发；
+    // EINTR 是被信号打断的正常返回，不算错
     uint64_t expirations = 0;
     ssize_t n = ::read(timer_fd_.get(), &expirations, sizeof(expirations));
-    if(n != sizeof(expirations) && errno != EAGAIN) {
-        perror("timerfd read failed");
+    if(n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        std::perror("timerfd read failed");
         return;
     }
     close_idle_connections();
@@ -168,24 +171,26 @@ void EpollServer::close_idle_connections() {
     if(cfg_.idle_timeout <= 0) return;
 
     // 收集先于删除：close 回调里会 erase connections_，边遍历边删会失效
-    vector<int> expired;
+    std::vector<int> expired;
     expired.reserve(8);
     for(const auto& kv : connections_) {
-        const auto& conn = kv.second;
-        if(conn->idle_seconds() >= cfg_.idle_timeout)
+        if(kv.second->idle_seconds() >= cfg_.idle_timeout)
             expired.push_back(kv.first);
     }
     for(int fd : expired) {
         auto it = connections_.find(fd);
         if(it == connections_.end()) continue;
-        cout << "[Server] 空闲超时 " << cfg_.idle_timeout << "s，关闭 FD=" << fd << endl;
+        std::cout << "[Server] 空闲超时 " << cfg_.idle_timeout << "s，关闭 FD=" << fd << std::endl;
         it->second->force_close();   // 资源保护：不等排空，立即释放连接
     }
 }
 
 void EpollServer::handle_new_connection() {
     while(true) {
-        int conn_fd = accept(listen_fd_.get(), nullptr, nullptr);
+        // accept4 一次系统调用搞定「非阻塞 + CLOEXEC」：省掉一次 fcntl，
+        // 也避免 fd 泄漏给将来 fork 出来的子进程
+        int conn_fd = ::accept4(listen_fd_.get(), nullptr, nullptr,
+                                SOCK_NONBLOCK | SOCK_CLOEXEC);
         if(conn_fd < 0) {
             if(errno == EINTR) continue;
             if(errno == EAGAIN || errno == EWOULDBLOCK) return;
@@ -195,51 +200,45 @@ void EpollServer::handle_new_connection() {
                 // 再次触发，只处理一条会让其余已三次握手的连接无限期挂在队列里
                 // （客户端 connect 成功，然后永远收不到任何响应）。
                 // 这里不接管这些连接：accept 到就 close，对端立刻收到 RST/FIN。
-                if(idle_fd_ >= 0) { ::close(idle_fd_); idle_fd_ = -1; }
+                idle_fd_.reset();
                 while(true) {
-                    int rejected = accept(listen_fd_.get(), nullptr, nullptr);
+                    int rejected = ::accept4(listen_fd_.get(), nullptr, nullptr,
+                                             SOCK_NONBLOCK | SOCK_CLOEXEC);
                     if(rejected < 0) {
                         if(errno == EINTR) continue;
                         if(errno != EAGAIN && errno != EWOULDBLOCK)
-                            perror("accept (EMFILE retry)");
+                            std::perror("accept (EMFILE retry)");
                         break;
                     }
                     ::close(rejected);   // 每轮用完即还，腾出的槽位供下一次 accept
                 }
-                idle_fd_ = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
-                if(idle_fd_ < 0)
-                    cerr << "[Server] 警告: 预留 fd 重建失败（" << strerror(errno)
-                         << "），后续连接释放时会重试" << endl;
+                idle_fd_.reset(::open("/dev/null", O_RDONLY | O_CLOEXEC));
+                if(idle_fd_.get() < 0)
+                    std::cerr << "[Server] 警告: 预留 fd 重建失败（" << std::strerror(errno)
+                              << "），后续连接释放时会重试" << std::endl;
                 return;   // fd 已耗尽，本轮不再 accept
             }
-            perror("accept");
+            std::perror("accept");
             return;
         }
 
         // 连接数上限：超过直接关掉，不进入连接表
         if(cfg_.max_connections > 0 && connections_.size() >= cfg_.max_connections) {
-            cerr << "[Server] 连接数已达上限 " << cfg_.max_connections
-                 << "，拒绝新连接 FD=" << conn_fd << endl;
+            std::cerr << "[Server] 连接数已达上限 " << cfg_.max_connections
+                      << "，拒绝新连接 FD=" << conn_fd << std::endl;
             ::close(conn_fd);
             continue;
         }
 
-        if(set_nonblocking(conn_fd) < 0) {
-            perror("set nonblocking conn_fd");
-            ::close(conn_fd);
-            continue;
-        }
-
-        // 业务回调：只做查表与转发，具体处理由注入的 handler 决定
-        auto conn = make_shared<Connection>(&main_loop_, UniqueFd{conn_fd},
-            [this](int fd, const FrameCodec::ParsedMessage& msg) {
-                if(cfg_.verbose)  // 逐包日志由 --verbose 打开；payload 必须转义后再打印
-                    cout << "[Server 收包] FD=" << fd << " seq=" << msg.hdr.seq_id
-                         << " len=" << msg.payload.size()
-                         << " Payload=" << log_safe(msg.payload) << endl;
-                auto it = this->connections_.find(fd);
-                if(it != this->connections_.end())
-                    this->handler_(*it->second, msg);
+        // 业务回调：把 Connection 自己交给 handler，具体处理由注入的 handler 决定
+        auto conn = std::make_shared<Connection>(&main_loop_, UniqueFd{conn_fd},
+            [this](Connection& c, const FrameCodec::ParsedMessage& msg) {
+                if(cfg_.verbose) {   // 逐包日志由 --verbose 打开；payload 必须转义后再打印
+                    std::cout << "[Server 收包] FD=" << c.fd() << " seq=" << msg.hdr.seq_id
+                              << " len=" << msg.payload.size()
+                              << " Payload=" << log_safe(msg.payload) << std::endl;
+                }
+                handler_(c, msg);
             },
             [this](int fd) { this->remove_connection(fd); },
             cfg_.send_high_water);
@@ -248,3 +247,5 @@ void EpollServer::handle_new_connection() {
         conn->connect_established();
     }
 }
+
+} // namespace net

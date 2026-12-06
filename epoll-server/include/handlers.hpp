@@ -1,8 +1,8 @@
 #pragma once
 #include "connection.hpp"
 #include "framecodec.hpp"
-#include <string>
-using namespace std;
+
+namespace net {
 
 // 业务处理器集合。Server 只认 BusinessHandler 这个签名，
 // 换业务只需要换一个 handler，不用动网络层。
@@ -23,3 +23,5 @@ public:
 //   2. 新增帧类型不能只改 handler：合法 type 的判定写死在
 //      FrameCodec::parse_header（framecodec.hpp），要连 codec 与 test_client
 //      的用例一起改。这条见 README「协议」一节。
+
+} // namespace net

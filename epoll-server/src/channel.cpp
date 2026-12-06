@@ -1,6 +1,8 @@
 #include "channel.hpp"
 #include "eventloop.hpp"
 
+namespace net {
+
 void Channel::enable_reading() {
     events_ |= EPOLLIN;
     loop_->update_channel(this);
@@ -12,12 +14,12 @@ void Channel::enable_writing() {
 }
 
 void Channel::disable_reading() {
-    events_ &= ~EPOLLIN;
+    events_ &= ~static_cast<uint32_t>(EPOLLIN);
     loop_->update_channel(this);
 }
 
 void Channel::disable_writing() {
-    events_ &= ~EPOLLOUT;
+    events_ &= ~static_cast<uint32_t>(EPOLLOUT);
     loop_->update_channel(this);
 }
 
@@ -48,3 +50,5 @@ void Channel::handle_events() {
         if((events_ & EPOLLOUT) && write_cb_) write_cb_();
     }
 }
+
+} // namespace net

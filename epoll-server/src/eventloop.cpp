@@ -1,33 +1,38 @@
 #include "eventloop.hpp"
-#include <stdexcept>
-#include <cstring>
 #include <cerrno>
 #include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <string>
 #include <sys/eventfd.h>
 #include <unistd.h>
-using namespace std;
+
+namespace net {
 
 EventLoop::EventLoop() {
-    epoll_fd_.reset(epoll_create1(0));
+    epoll_fd_.reset(::epoll_create1(EPOLL_CLOEXEC));
     if(epoll_fd_.get() < 0)
-        throw runtime_error("epoll_create1 failed: " + string(strerror(errno)));
-    wakeup_fd_.reset(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
+        throw std::runtime_error("epoll_create1 failed: " + std::string(std::strerror(errno)));
+    wakeup_fd_.reset(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
     if(wakeup_fd_.get() < 0)
-        throw runtime_error("eventfd failed: " + string(strerror(errno)));
+        throw std::runtime_error("eventfd failed: " + std::string(std::strerror(errno)));
 
     // wakeup fd 注册进本 loop：可读时把 eventfd 计数读掉即可，没有任务要跑
-    wakeup_channel_ = make_unique<Channel>(this, wakeup_fd_.get());
+    wakeup_channel_ = std::make_unique<Channel>(this, wakeup_fd_.get());
     wakeup_channel_->set_read_callback([this]() { this->handle_wakeup(); });
     wakeup_channel_->enable_reading();
+    if(!wakeup_channel_->registered())
+        throw std::runtime_error("eventfd 注册进 epoll 失败: " + std::string(std::strerror(errno)));
 }
 
 EventLoop::~EventLoop() = default;
 
 void EventLoop::handle_wakeup() {
-    uint64_t val;
+    // ET 模式必须把计数读干净；EINTR 是被信号打断的正常返回，不算错
+    uint64_t val = 0;
     ssize_t n = ::read(wakeup_fd_.get(), &val, sizeof(val));
-    if(n != sizeof(val) && errno != EAGAIN)
-        perror("eventfd read failed");
+    if(n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+        std::perror("eventfd read failed");
 }
 
 void EventLoop::quit() {
@@ -42,12 +47,12 @@ void EventLoop::quit() {
 }
 
 void EventLoop::loop() {
-    struct epoll_event events[net::kEventsMax];
+    struct epoll_event events[kEventsMax];
     while(!stopping_.load()) {
-        int n = epoll_wait(epoll_fd_.get(), events, static_cast<int>(net::kEventsMax), -1);
+        int n = ::epoll_wait(epoll_fd_.get(), events, static_cast<int>(kEventsMax), -1);
         if(n < 0) {
             if(errno == EINTR) continue;
-            perror("epoll_wait failed");
+            std::perror("epoll_wait failed");
             break;
         }
         for(int i = 0; i < n; i++) {
@@ -66,8 +71,8 @@ void EventLoop::update_channel(Channel* channel) {
     if(channel->events() == 0) {
         // 从未注册过的 fd 不必 DEL，省一次必然 ENOENT 的系统调用
         if(!channel->registered()) return;
-        if(epoll_ctl(epoll_fd_.get(), EPOLL_CTL_DEL, fd, nullptr) < 0 && errno != ENOENT)
-            perror("epoll_ctl DEL failed");
+        if(::epoll_ctl(epoll_fd_.get(), EPOLL_CTL_DEL, fd, nullptr) < 0 && errno != ENOENT)
+            std::perror("epoll_ctl DEL failed");
         channel->set_registered(false);
         return;
     }
@@ -78,20 +83,22 @@ void EventLoop::update_channel(Channel* channel) {
     // registered_ 决定起始 op：新 fd 直接 ADD，避免先 MOD 吃一次 ENOENT。
     // 两种回退都保留，防止标志与实际内核状态不同步（如上次 DEL 失败）。
     int op = channel->registered() ? EPOLL_CTL_MOD : EPOLL_CTL_ADD;
-    if(epoll_ctl(epoll_fd_.get(), op, fd, &ev) < 0) {
+    if(::epoll_ctl(epoll_fd_.get(), op, fd, &ev) < 0) {
         const int first = errno;
         if(op == EPOLL_CTL_MOD && first == ENOENT)       op = EPOLL_CTL_ADD;
         else if(op == EPOLL_CTL_ADD && first == EEXIST)  op = EPOLL_CTL_MOD;
         else {
-            perror(op == EPOLL_CTL_ADD ? "epoll_ctl ADD failed" : "epoll_ctl MOD failed");
+            std::perror(op == EPOLL_CTL_ADD ? "epoll_ctl ADD failed" : "epoll_ctl MOD failed");
             channel->set_registered(false);
             return;
         }
-        if(epoll_ctl(epoll_fd_.get(), op, fd, &ev) < 0) {
-            perror(op == EPOLL_CTL_ADD ? "epoll_ctl ADD failed" : "epoll_ctl MOD failed");
+        if(::epoll_ctl(epoll_fd_.get(), op, fd, &ev) < 0) {
+            std::perror(op == EPOLL_CTL_ADD ? "epoll_ctl ADD failed" : "epoll_ctl MOD failed");
             channel->set_registered(false);
             return;
         }
     }
     channel->set_registered(true);
 }
+
+} // namespace net

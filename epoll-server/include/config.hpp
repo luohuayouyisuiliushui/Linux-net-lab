@@ -10,7 +10,7 @@
 //        仍可用 -D 覆盖（例：CI 拿两种上限各编一遍做边界测试），
 //        但宏只出现在本文件，其它翻译单元一律写 net::kXxx。
 //
-//   ② 运行期配置  ServerConfig
+//   ② 运行期配置  net::ServerConfig
 //        只影响策略，不影响布局。命令行填充，进程启动时定死。
 //        一个对象就是「当前生效配置」的全集，可用 --dump-config 打印。
 //
@@ -58,18 +58,18 @@ inline constexpr std::size_t   kDefaultMaxConnections  = 10000;         // 0 = �
 inline constexpr int           kDefaultIdleTimeoutSec  = 300;           // 0 = 关闭
 inline constexpr int           kDefaultTimerTickSec    = 10;
 
-} // namespace net
-
 // ============================================================================
 // 运行期配置：进程启动时由命令行填好，之后只读。
 // 每个字段的 0 语义都在注释里写死，不允许靠调用方猜。
 // ============================================================================
 struct ServerConfig {
-    std::uint16_t port            = net::kDefaultPort;
-    std::size_t   backlog         = net::kDefaultBacklog;
-    std::size_t   send_high_water = net::kDefaultSendHighWater;   // 0 = 关闭背压保护
-    std::size_t   max_connections = net::kDefaultMaxConnections;  // 0 = 不限制
-    int           idle_timeout    = net::kDefaultIdleTimeoutSec;  // 秒，0 = 关闭空闲回收
-    int           timer_tick      = net::kDefaultTimerTickSec;    // 秒，必须 > 0
-    bool          verbose         = false;                        // 逐包日志
+    std::uint16_t port            = kDefaultPort;
+    std::size_t   backlog         = kDefaultBacklog;
+    std::size_t   send_high_water = kDefaultSendHighWater;   // 0 = 关闭背压保护
+    std::size_t   max_connections = kDefaultMaxConnections;  // 0 = 不限制
+    int           idle_timeout    = kDefaultIdleTimeoutSec;  // 秒，0 = 关闭空闲回收
+    int           timer_tick      = kDefaultTimerTickSec;    // 秒，必须 > 0
+    bool          verbose         = false;                   // 逐包日志
 };
+
+} // namespace net

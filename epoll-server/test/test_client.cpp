@@ -1,8 +1,8 @@
-// C++ 测试客户端：对齐 tmp/test_client.py 与 tmp/stress_client.py 的功能，
-// 并补上 Python 脚本缺失的 seq_id / type 校验（实现 echo 修复后本应原样带回）。
-// 编译（在 tmp/ 下）：g++ -I. -std=c++17 -O2 -Wall -Wextra -pthread test/test_client.cpp -o test/test_client
-// 用法：./test_client <host> <port> <mode> [count] [conns] [batch]
-//       mode = seq | pipeline | concurrent | edge
+// C++ 测试客户端：网络四模式（seq / pipeline / concurrent / edge）+ 纯逻辑单元测试（unit）。
+// 编译：在项目根执行 make client（产物 build/test_client）
+// 用法：./build/test_client <host> <port> <mode> [count] [conns] [batch]
+//       mode = ping | seq | pipeline | concurrent | edge
+//       ./build/test_client unit    只跑 Buffer / FrameCodec 断言，不需要服务端
 #include <arpa/inet.h>
 #include "config.hpp"
 #include "buffer.hpp"
@@ -10,8 +10,10 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <mutex>
@@ -22,6 +24,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 using namespace std;
+using namespace net;
 
 using Clock = chrono::steady_clock;
 
@@ -555,6 +558,11 @@ static int run_pipeline(const string& host, uint16_t port, size_t total) {
 // 模式 3：多连接并发，每连接 batch pipeline；seq 全局唯一可校验
 static int run_concurrent(const string& host, uint16_t port, size_t conns,
                           size_t total, size_t batch) {
+    // seq = tid * 10^7 + ...：tid 超过 429 就溢出 uint32，逐帧校验会静默失效
+    if(conns > 400) {
+        cerr << "conns 过大（>400 会让 seq 溢出 uint32，校验失效）\n";
+        return 1;
+    }
     if(conns == 0) conns = 1;
     if(batch == 0) batch = 1;
     size_t per_conn = max<size_t>(1, total / conns);
@@ -748,6 +756,7 @@ int main(int argc, char* argv[]) {
                   << "       " << argv[0] << " unit             只跑单元测试，不需要服务端\n";
         return 1;
     }
+    signal(SIGPIPE, SIG_IGN);
     string host = argv[1];
     int port = atoi(argv[2]);
     string mode = argv[3];

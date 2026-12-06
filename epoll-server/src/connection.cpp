@@ -1,16 +1,18 @@
 #include "connection.hpp"
-#include <iostream>
-#include <sys/socket.h>
-#include <poll.h>
 #include <cerrno>
-#include <cstdio>    
-#include <utility>   
-using namespace std;
+#include <cstdio>
+#include <iostream>
+#include <poll.h>
+#include <sys/socket.h>
+#include <utility>
 
-Connection::Connection(EventLoop* loop, UniqueFd&& fd, MessageCallback msg_cb, CloseCallback close_cb,
-                       size_t send_high_water)
-    : fd_(move(fd)), channel_(make_unique<Channel>(loop, fd_.get())), msg_cb_(move(msg_cb)),
-      close_cb_(move(close_cb)), send_high_water_(send_high_water)
+namespace net {
+
+Connection::Connection(EventLoop* loop, UniqueFd&& fd, MessageCallback msg_cb,
+                       CloseCallback close_cb, std::size_t send_high_water)
+    : fd_(std::move(fd)), channel_(std::make_unique<Channel>(loop, fd_.get())),
+      msg_cb_(std::move(msg_cb)), close_cb_(std::move(close_cb)),
+      send_high_water_(send_high_water)
 {
     channel_->set_read_callback([this]() { this->handle_read(); });
     channel_->set_write_callback([this]() { this->handle_write(); });
@@ -28,20 +30,20 @@ void Connection::connect_established() {
     // epoll_ctl 注册失败时内核根本没在监听这个 fd，留着就是"假活"连接：
     // 客户端能 connect 成功但永远收不到回显。直接关掉，让对端立刻感知。
     if(!channel_->registered()) {
-        cerr << "[Connection] epoll 注册失败，关闭连接 FD=" << fd_.get() << endl;
+        std::cerr << "[Connection] epoll 注册失败，关闭连接 FD=" << fd_.get() << std::endl;
         handle_close();
     }
 }
 
-void Connection::send_frame(const FrameCodec::Header& hdr, const string& payload) {
+void Connection::send_frame(const FrameCodec::Header& hdr, const std::string& payload) {
     if(closed_) return;
 
     // 帧头长度以 payload 为准，不信任调用方填的 hdr.length：
     // 两者不一致时会把「自己解析器都判非法的帧」发出去，对端按 header 里的
     // length 等数据，帧边界直接错位（实测：hdr.length=3 + 2 字节 body）。
-    if(payload.size() > net::kMaxBodyLen) {
-        cerr << "[Connection] 请求发送 " << payload.size() << " 字节 body，超过协议上限 "
-             << net::kMaxBodyLen << "，拒绝并断开 FD=" << fd_.get() << endl;
+    if(payload.size() > kMaxBodyLen) {
+        std::cerr << "[Connection] 请求发送 " << payload.size() << " 字节 body，超过协议上限 "
+                  << kMaxBodyLen << "，拒绝并断开 FD=" << fd_.get() << std::endl;
         handle_close();
         return;
     }
@@ -50,10 +52,12 @@ void Connection::send_frame(const FrameCodec::Header& hdr, const string& payload
 
     // 高水位：对端只发不收时 send_buf_ 会一直涨，超过阈值判定为慢客户端，
     // 直接断开，避免单连接耗尽服务端内存。阈值来自 ServerConfig，0 表示关闭。
-    const size_t framelen = FrameCodec::HEADER_SIZE + payload.size();
+    // 注意阈值约束的是"待发数据量"，不是容量：Buffer 按 2 倍几何扩容，
+    // 极端情况下单连接常驻内存约为阈值的两倍。
+    const std::size_t framelen = FrameCodec::HEADER_SIZE + payload.size();
     if(send_high_water_ > 0 && send_buf_.readable_bytes() + framelen > send_high_water_) {
-        cerr << "[Connection] 发送缓冲超过高水位 " << send_high_water_
-             << " 字节，断开慢客户端 FD=" << fd_.get() << endl;
+        std::cerr << "[Connection] 发送缓冲超过高水位 " << send_high_water_
+                  << " 字节，断开慢客户端 FD=" << fd_.get() << std::endl;
         handle_close();
         return;
     }
@@ -66,14 +70,14 @@ void Connection::send_frame(const FrameCodec::Header& hdr, const string& payload
         flush_send_buf();
 }
 
-void Connection::drain_until(chrono::steady_clock::time_point deadline) {
+void Connection::drain_until(std::chrono::steady_clock::time_point deadline) {
     // 停机前把用户态发送缓冲排空：stop() 只是跳出 loop，缓冲里的数据会随对象销毁丢掉。
     // 只等 deadline 这么久，对端停读时不会把退出流程挂住。
     while(!closed_ && !send_buf_.empty()) {
-        auto now = chrono::steady_clock::now();
+        auto now = std::chrono::steady_clock::now();
         if(now >= deadline) break;
         int ms = static_cast<int>(
-            chrono::duration_cast<chrono::milliseconds>(deadline - now).count());
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
         if(ms > 10) ms = 10;
         struct pollfd pfd{fd_.get(), POLLOUT, 0};
         int r = ::poll(&pfd, 1, ms);
@@ -86,8 +90,9 @@ void Connection::drain_until(chrono::steady_clock::time_point deadline) {
 }
 
 long Connection::idle_seconds() const {
-    auto now = chrono::steady_clock::now();
-    return chrono::duration_cast<chrono::seconds>(now - last_active_).count();
+    auto now = std::chrono::steady_clock::now();
+    return static_cast<long>(
+        std::chrono::duration_cast<std::chrono::seconds>(now - last_active_).count());
 }
 
 void Connection::force_close() {
@@ -100,23 +105,24 @@ void Connection::force_close() {
 
 void Connection::flush_send_buf() {
     while(!send_buf_.empty()) {
-        ssize_t n = send(fd_.get(), send_buf_.peek(), send_buf_.readable_bytes(), MSG_NOSIGNAL);
+        ssize_t n = ::send(fd_.get(), send_buf_.peek(), send_buf_.readable_bytes(), MSG_NOSIGNAL);
         if(n > 0) {
-            send_buf_.retrieve(static_cast<size_t>(n));   // O(1) 前移读游标，不搬移内存
+            send_buf_.retrieve(static_cast<std::size_t>(n));   // O(1) 前移读游标，不搬移内存
             touch();   // 写成功同样算连接活跃：主动推送的场景下不会有读事件
-        } else if(n == 0) {
+            continue;
+        }
+        if(n == 0) {
             // send 返回 0 对流式 socket 极少见，但若不处理会在这里死循环卡死整个 loop
             break;
-        } else {
-            if(errno == EINTR) continue;
-            if(errno == EAGAIN || errno == EWOULDBLOCK) break;
-            if(errno == EPIPE || errno == ECONNRESET) {
-                handle_close();
-                return;
-            }
-            perror("send failed");
-            break;
         }
+        if(errno == EINTR) continue;
+        if(errno == EAGAIN || errno == EWOULDBLOCK) break;
+        // 其余错误（EPIPE / ECONNRESET / ENOTCONN / EACCES ...）都属于"这条连接
+        // 已经发不出去了"：只 break 不关闭的话，缓冲非空 + EPOLLOUT 已挂，ET 下
+        // 内核不会再报可写，连接会僵死到空闲超时才被回收，白占一个 fd。
+        std::perror("[Connection] send failed，关闭连接");
+        handle_close();
+        return;
     }
     if(!send_buf_.empty()) {
         if(!channel_->is_writing()) {
@@ -124,7 +130,7 @@ void Connection::flush_send_buf() {
             // epoll_ctl 失败（ENOMEM/ENOSPC 等）时内核不会给 EPOLLOUT，
             // 这条连接会永远卡在"有数据发不出"的状态：静默降级不如直接断开。
             if(!channel_->registered()) {
-                cerr << "[Connection] 挂 EPOLLOUT 失败，断开 FD=" << fd_.get() << endl;
+                std::cerr << "[Connection] 挂 EPOLLOUT 失败，断开 FD=" << fd_.get() << std::endl;
                 handle_close();
                 return;
             }
@@ -142,9 +148,9 @@ void Connection::flush_send_buf() {
 
 void Connection::handle_read() {
     auto guard = shared_from_this();
-    char buf[net::kReadBufSize];
+    char buf[kReadBufSize];
     while(!closed_) {
-        ssize_t n = recv(fd_.get(), buf, sizeof(buf), 0);
+        ssize_t n = ::recv(fd_.get(), buf, sizeof(buf), 0);
         if(n < 0) {
             if(errno == EINTR) continue;
             if(errno == EWOULDBLOCK || errno == EAGAIN) break;
@@ -152,10 +158,11 @@ void Connection::handle_read() {
                 handle_close();
                 break;
             }
-            perror("recv failed");
+            std::perror("[Connection] recv failed");
             handle_close();
             break;
-        } else if(n == 0) {
+        }
+        if(n == 0) {
             // 对端已发 FIN（半关闭）：先禁读，避免 ET 模式下反复触发 EPOLLIN；
             // 然后把积压的回显发完再收尾，直接 close 会把最后一批数据丢掉
             channel_->disable_reading();
@@ -167,21 +174,21 @@ void Connection::handle_read() {
             }
             handle_close();
             break;
-        } else {
-            touch();   // 有数据到达即视为活跃，重置空闲计时
-            recv_buf_.append(buf, static_cast<size_t>(n));
-            while(!closed_) {
-                // Codec 只解析不消费；Connection 负责挪动缓冲区游标
-                auto msg = codec_.parse_frame(recv_buf_.peek(), recv_buf_.readable_bytes());
-                if(!msg) break;
-                if(msg_cb_) msg_cb_(fd_.get(), msg.value());
-                recv_buf_.retrieve(FrameCodec::HEADER_SIZE + msg.value().payload.size());
-            }
-            if(codec_.failed()) {
-                cerr << "[Connection] 非法帧头，断开连接 FD=" << fd_.get() << endl;
-                handle_close();
-                return;
-            }
+        }
+
+        touch();   // 有数据到达即视为活跃，重置空闲计时
+        recv_buf_.append(buf, static_cast<std::size_t>(n));
+        while(!closed_) {
+            // Codec 只解析不消费；Connection 负责挪动缓冲区游标
+            auto msg = codec_.parse_frame(recv_buf_.peek(), recv_buf_.readable_bytes());
+            if(!msg) break;
+            if(msg_cb_) msg_cb_(*this, msg.value());
+            recv_buf_.retrieve(FrameCodec::HEADER_SIZE + msg.value().payload.size());
+        }
+        if(codec_.failed()) {
+            std::cerr << "[Connection] 非法帧头，断开连接 FD=" << fd_.get() << std::endl;
+            handle_close();
+            return;
         }
     }
 }
@@ -197,9 +204,15 @@ void Connection::handle_close() {
     closed_ = true;
     auto guard = shared_from_this();
     channel_->disable_all();
+    // 顺序是硬约束：必须先让 Server 把 fd 从连接表里 erase（close_cb_ 里做），
+    // fd 本身要等 shared_ptr 归零（retire 到本批事件派发完）才真正 close。
+    // 反过来的话，fd 号会在旧连接还在收尾时就被新连接复用，
+    // 旧连接的 erase 会把新连接从表里误删。
     if(close_cb_) {
-        auto cb = move(close_cb_);
+        auto cb = std::move(close_cb_);
         close_cb_ = nullptr;
         cb(fd_.get());
     }
 }
+
+} // namespace net

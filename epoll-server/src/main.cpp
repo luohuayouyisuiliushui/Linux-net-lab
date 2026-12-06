@@ -1,17 +1,20 @@
-#include "server.hpp"
-#include "handlers.hpp"
 #include "config.hpp"
-#include <iostream>
+#include "handlers.hpp"
+#include "server.hpp"
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <csignal>
 #include <getopt.h>
+#include <iostream>
+#include <stdexcept>
 #include <string>
-#include <vector>
 #include <variant>
-#include <algorithm>
+#include <vector>
+
+using namespace net;
 using namespace std;
 
 // ============================================================================
@@ -49,7 +52,7 @@ static void usage(const char* prog);
 
 static void act_dump()    { g_dump = true; }
 static void act_help()    { usage(g_prog); exit(0); }
-static void act_version() { printf("%s %s\n", g_prog, net::kVersion); exit(0); }
+static void act_version() { printf("%s %s\n", g_prog, kVersion); exit(0); }
 
 static const OptSpec kOpts[] = {
     {"port",         'p', Arg::Num,  "port",            "监听端口",                    1,       65535,    &ServerConfig::port,           nullptr},
@@ -149,7 +152,7 @@ static void usage(const char* prog) {
     }
     printf("\n编译期常量只有三个，改它们才需要重编译：\n");
     printf("  NET_MAX_BODY_LEN(%zu) / NET_EVENTS_MAX(%zu) / NET_READ_BUF_SIZE(%zu)\n",
-           net::kMaxBodyLen, net::kEventsMax, net::kReadBufSize);
+           kMaxBodyLen, kEventsMax, kReadBufSize);
     printf("  覆盖方式: make NET_MAX_BODY_LEN=4096，或写进 config.local.mk 后 make\n");
 }
 
@@ -168,12 +171,14 @@ static void dump_config(const ServerConfig& cfg) {
             printf("%-*s = %lu\n", static_cast<int>(w), o.dump_name, field_get(cfg, o.field));
     }
     printf("# 编译期常量（需要重编译才能改）\n");
-    printf("%-*s = %zu\n", static_cast<int>(w), "kMaxBodyLen",     net::kMaxBodyLen);
-    printf("%-*s = %zu\n", static_cast<int>(w), "kEventsMax",      net::kEventsMax);
-    printf("%-*s = %zu\n", static_cast<int>(w), "kReadBufSize",    net::kReadBufSize);
-    printf("%-*s = %zu\n", static_cast<int>(w), "kBufferInitSize", net::kBufferInitSize);
+    printf("%-*s = %zu\n", static_cast<int>(w), "kMaxBodyLen",     kMaxBodyLen);
+    printf("%-*s = %zu\n", static_cast<int>(w), "kEventsMax",      kEventsMax);
+    printf("%-*s = %zu\n", static_cast<int>(w), "kReadBufSize",    kReadBufSize);
+    printf("%-*s = %zu\n", static_cast<int>(w), "kBufferInitSize", kBufferInitSize);
 }
 
+// 信号处理里只能碰 async-signal-safe 的东西：stop() 内部只有 atomic store + write(eventfd)。
+// g_server 必须在 server 对象析构前清空，否则 catch 路径下晚到的信号会打到野指针上。
 static EpollServer* g_server = nullptr;
 
 static void on_signal(int) { if(g_server) g_server->stop(); }
@@ -229,10 +234,10 @@ int main(int argc, char* argv[]) {
 
     // 高水位小于一帧时，每条连接发第一帧就会被判定为慢客户端断开（实测：发 1 帧即 EOF）。
     // 这种配置只会让人以为"服务端随机断连"，启动前直接拦掉。
-    const unsigned long one_frame = FrameCodec::HEADER_SIZE + net::kMaxBodyLen;
+    const unsigned long one_frame = FrameCodec::HEADER_SIZE + kMaxBodyLen;
     if(cfg.send_high_water > 0 && cfg.send_high_water < one_frame) {
         cerr << "错误: --high-water 必须为 0（关闭）或至少 " << one_frame
-             << "（一帧大小 = 8 字节头 + " << net::kMaxBodyLen << " 字节 body），收到 "
+             << "（一帧大小 = 8 字节头 + " << kMaxBodyLen << " 字节 body），收到 "
              << cfg.send_high_water << "\n";
         return 2;
     }
@@ -241,6 +246,10 @@ int main(int argc, char* argv[]) {
         dump_config(cfg);
         return 0;
     }
+
+    // 对端提前关闭时 write/send 的默认动作是 SIGPIPE 杀进程。
+    // 数据面已经用 MSG_NOSIGNAL 兜住，这里再关一次是为了将来新增写路径时不会踩坑。
+    signal(SIGPIPE, SIG_IGN);
 
     try {
         cout << "[Main] 正在启动单线程 EpollServer，监听端口 " << cfg.port
@@ -265,6 +274,7 @@ int main(int argc, char* argv[]) {
         g_server = nullptr;
         cout << "[Main] 已退出。" << endl;
     } catch (const exception& e) {
+        g_server = nullptr;   // server 已随栈展开析构，别让后续信号再打进来
         cerr << "[Main] 服务器发生致命错误挂了: " << e.what() << endl;
         return 1;
     }

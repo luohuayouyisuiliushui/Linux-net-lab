@@ -68,7 +68,12 @@ echo "--- 命令行边界 ---"
 expect_exit 0 "$BIN" --help
 expect_exit 0 "$BIN" --version
 expect_exit 0 "$BIN" --port 2401 --dump-config
+expect_exit 0 "$BIN" --bind-addr 127.0.0.1 --dump-config
 expect_exit 0 "$BIN" --verbose --high-water 0 --idle-timeout 0 --dump-config
+expect_exit 2 "$BIN" --bind-addr 999.1.1.1
+expect_exit 2 "$BIN" --bind-addr localhost
+expect_exit 2 "$BIN" --bind-addr
+expect_exit 1 "$BIN" --port 2402 --bind-addr 192.0.2.1   # TEST-NET-1，本机没有这个地址，bind 必须失败
 expect_exit 2 "$BIN" --port 0
 expect_exit 2 "$BIN" --port abc
 expect_exit 2 "$BIN" --port 70000

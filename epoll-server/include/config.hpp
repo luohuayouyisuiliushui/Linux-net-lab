@@ -1,6 +1,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 // ============================================================================
 // 配置分两层，判据是「改它会不会改变内存布局或协议边界」
@@ -51,6 +52,9 @@ inline constexpr std::size_t kBufferInitSize = 1024;
 inline constexpr const char* kVersion = "1.0.0";
 
 // ---- ② 运行期配置的默认值（唯一来源，ServerConfig 从这里取初值）----
+// 监听地址：点分十进制 IPv4。"0.0.0.0" 即 INADDR_ANY（全部网卡），
+// 只监听本机回环写 "127.0.0.1"。绑哪个地址是部署策略，不该埋在 server.cpp 里。
+inline constexpr const char*   kDefaultBindAddr        = "0.0.0.0";
 inline constexpr std::uint16_t kDefaultPort            = 2222;
 inline constexpr std::size_t   kDefaultBacklog         = 128;
 inline constexpr std::size_t   kDefaultSendHighWater   = 1024 * 1024;   // 0 = 关闭
@@ -63,6 +67,7 @@ inline constexpr int           kDefaultTimerTickSec    = 10;
 // 每个字段的 0 语义都在注释里写死，不允许靠调用方猜。
 // ============================================================================
 struct ServerConfig {
+    std::string   bind_addr       = kDefaultBindAddr;        // 点分十进制 IPv4，bind 前由 inet_pton 校验
     std::uint16_t port            = kDefaultPort;
     std::size_t   backlog         = kDefaultBacklog;
     std::size_t   send_high_water = kDefaultSendHighWater;   // 0 = 关闭背压保护

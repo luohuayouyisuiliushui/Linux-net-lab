@@ -2,6 +2,7 @@
 #include "handlers.hpp"
 #include "server.hpp"
 #include <algorithm>
+#include <arpa/inet.h>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -10,6 +11,7 @@
 #include <csignal>
 #include <getopt.h>
 #include <iostream>
+#include <netinet/in.h>
 #include <stdexcept>
 #include <string>
 #include <variant>
@@ -31,6 +33,7 @@ using FieldRef = variant<uint16_t ServerConfig::*,
 
 enum class Arg : uint8_t {
     Num,    // 需要参数，按 lo..hi 校验
+    Str,    // 需要参数，按字符串规则校验（目前只有 bind_addr）
     Flag,   // 无参数，把 bool 字段置 true
     Mode    // 无参数，执行一个动作（help / version / dump-config）
 };
@@ -44,6 +47,7 @@ struct OptSpec {
     unsigned long lo, hi;    // 仅 Arg::Num 有效
     FieldRef    field;       // 仅 Num / Flag 有效
     void      (*act)();      // 仅 Mode 有效
+    std::string ServerConfig::* str_field = nullptr;   // 仅 Str 有效
 };
 
 static bool        g_dump  = false;
@@ -56,6 +60,7 @@ static void act_help()    { usage(g_prog); exit(0); }
 static void act_version() { printf("%s %s\n", g_prog, kVersion); exit(0); }
 
 static const OptSpec kOpts[] = {
+    {"bind-addr",    'a', Arg::Str,  "bind_addr",       "监听地址（点分十进制 IPv4，0.0.0.0=全部网卡）", 0,      0,        FieldRef{},                    nullptr,  &ServerConfig::bind_addr},
     {"port",         'p', Arg::Num,  "port",            "监听端口",                    1,       65535,    &ServerConfig::port,           nullptr},
     {"backlog",      'b', Arg::Num,  "backlog",         "listen 队列长度",              1,       65535,    &ServerConfig::backlog,        nullptr},
     {"high-water",   0,   Arg::Num,  "send_high_water", "单连接发送缓冲高水位（字节，0=关闭）", 0,       1UL << 30, &ServerConfig::send_high_water, nullptr},
@@ -83,6 +88,13 @@ static bool parse_num(const char* text, unsigned long low, unsigned long high, u
     return true;
 }
 
+// 只收点分十进制 IPv4：inet_pton 会拒绝 "localhost"、"256.1.1.1"、"1.2.3"、"1.2.3.4 "。
+// 在这里拦掉，地址写错就是命令行错误（exit 2），不会拖到 bind 才变成运行期异常。
+static bool is_ipv4_literal(const char* text) {
+    struct in_addr a{};
+    return text && ::inet_pton(AF_INET, text, &a) == 1;
+}
+
 static unsigned long field_get(const ServerConfig& cfg, const FieldRef& f) {
     return visit([&cfg](auto m) -> unsigned long { return static_cast<unsigned long>(cfg.*m); }, f);
 }
@@ -96,12 +108,14 @@ static bool field_is_bool(const FieldRef& f) {
 }
 
 // 长选项的 val：有短选项就用短字符，否则用 1000+下标；两种都从同一张表查回来
+static bool takes_value(Arg a) { return a == Arg::Num || a == Arg::Str; }
+
 static vector<struct option> build_long_opts() {
     vector<struct option> out;
     out.reserve(kOptCount + 1);
     for(size_t i = 0; i < kOptCount; ++i)
         out.push_back({kOpts[i].name,
-                       kOpts[i].arg == Arg::Num ? required_argument : no_argument,
+                       takes_value(kOpts[i].arg) ? required_argument : no_argument,
                        nullptr,
                        kOpts[i].sn ? static_cast<int>(kOpts[i].sn)
                                    : 1000 + static_cast<int>(i)});
@@ -114,7 +128,7 @@ static string build_short_opts() {
     for(const auto& o : kOpts) {
         if(!o.sn) continue;
         out += o.sn;
-        if(o.arg == Arg::Num) out += ':';
+        if(takes_value(o.arg)) out += ':';
     }
     return out;
 }
@@ -139,13 +153,16 @@ static void usage(const char* prog) {
         else     { left += "    "; }
         left += "--";
         left += o.name;
-        if(o.arg == Arg::Num) left += " <n>";
+        if(o.arg == Arg::Num)      left += " <n>";
+        else if(o.arg == Arg::Str) left += " <ip>";
 
         string right = o.help;
         if(o.arg == Arg::Num) {
             char def[64];
             snprintf(def, sizeof(def), "（默认 %lu）", field_get(d, o.field));
             right += def;
+        } else if(o.arg == Arg::Str) {
+            right += "（默认 " + (d.*o.str_field) + "）";
         }
         size_t lw = left.size();
         printf("%s%s%s\n", left.c_str(),
@@ -165,7 +182,9 @@ static void dump_config(const ServerConfig& cfg) {
     printf("# 运行期配置（命令行可覆盖；取值含义与 0 的语义见 --help）\n");
     for(const auto& o : kOpts) {
         if(!o.dump_name) continue;
-        if(field_is_bool(o.field))
+        if(o.arg == Arg::Str)
+            printf("%-*s = %s\n", static_cast<int>(w), o.dump_name, (cfg.*o.str_field).c_str());
+        else if(field_is_bool(o.field))
             printf("%-*s = %s\n", static_cast<int>(w), o.dump_name,
                    field_get(cfg, o.field) ? "true" : "false");
         else
@@ -225,6 +244,14 @@ int main(int argc, char* argv[]) {
             field_set(cfg, spec->field, v);
             break;
         }
+        case Arg::Str:
+            if(!is_ipv4_literal(optarg)) {
+                cerr << "错误: --" << spec->name << " 需要点分十进制 IPv4 地址，收到 \""
+                     << (optarg ? optarg : "") << "\"\n";
+                return 2;
+            }
+            cfg.*spec->str_field = optarg;
+            break;
         case Arg::Flag:
             field_set(cfg, spec->field, 1);
             break;
@@ -261,7 +288,7 @@ int main(int argc, char* argv[]) {
     signal(SIGPIPE, SIG_IGN);
 
     try {
-        cout << "[Main] 正在启动单线程 EpollServer，监听端口 " << cfg.port
+        cout << "[Main] 正在启动单线程 EpollServer，监听 " << cfg.bind_addr << ":" << cfg.port
              << "，backlog=" << cfg.backlog
              << "，max_conn=" << cfg.max_connections
              << "，high_water=" << cfg.send_high_water

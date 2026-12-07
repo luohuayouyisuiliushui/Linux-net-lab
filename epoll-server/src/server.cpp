@@ -1,5 +1,6 @@
 #include "server.hpp"
 #include <algorithm>
+#include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -79,9 +80,13 @@ EpollServer::EpollServer(ServerConfig cfg, BusinessHandler handler)
         throw std::runtime_error("socket call failed: " + std::string(std::strerror(errno)));
 
     struct sockaddr_in addr{};
-    addr.sin_family      = AF_INET;
-    addr.sin_port        = htons(cfg_.port);
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_family = AF_INET;
+    addr.sin_port   = htons(cfg_.port);
+    // 监听地址是运行期配置：INADDR_ANY 只是 bind_addr="0.0.0.0" 的特例，不再硬编码在代码里。
+    // main 已在解析命令行时拦过一遍；这里再校验一次，因为 EpollServer 也允许被程序化构造。
+    if(::inet_pton(AF_INET, cfg_.bind_addr.c_str(), &addr.sin_addr) != 1)
+        throw std::runtime_error("监听地址非法: \"" + cfg_.bind_addr +
+                                 "\"（需要点分十进制 IPv4）");
 
     int opt = 1;
     if(::setsockopt(listen_fd_.get(), SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0)

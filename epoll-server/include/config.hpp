@@ -62,6 +62,13 @@ inline constexpr std::size_t   kDefaultMaxConnections  = 10000;         // 0 = �
 inline constexpr int           kDefaultIdleTimeoutSec  = 300;           // 0 = 关闭
 inline constexpr int           kDefaultTimerTickSec    = 10;
 
+// 进程自身固定占用的描述符预留：stdin/out/err(3) + epoll + eventfd + listen
+// + timerfd + 预留 fd，再留几个给瞬时 accept。--max-conn 与 RLIMIT_NOFILE 比较时扣掉它。
+inline constexpr std::size_t   kFdReserve              = 16;
+
+// 内存量级：最坏待发内存 ≈ max_connections × send_high_water（默认 10000 × 1 MiB ≈ 10 GiB，
+// 不是常驻，只在全员慢客户端时逼近）。压内存就调这两个值，不加跨连接的全局预算逻辑。
+
 // ============================================================================
 // 运行期配置：进程启动时由命令行填好，之后只读。
 // 每个字段的 0 语义都在注释里写死，不允许靠调用方猜。
@@ -71,7 +78,8 @@ struct ServerConfig {
     std::uint16_t port            = kDefaultPort;
     std::size_t   backlog         = kDefaultBacklog;
     std::size_t   send_high_water = kDefaultSendHighWater;   // 0 = 关闭背压保护
-    std::size_t   max_connections = kDefaultMaxConnections;  // 0 = 不限制
+    // 0 = 不限制；非 0 时启动会按 RLIMIT_NOFILE - kFdReserve 收敛，超了自动下调并告警
+    std::size_t   max_connections = kDefaultMaxConnections;
     int           idle_timeout    = kDefaultIdleTimeoutSec;  // 秒，0 = 关闭空闲回收
     int           timer_tick      = kDefaultTimerTickSec;    // 秒，必须 > 0
     bool          verbose         = false;                   // 逐包日志

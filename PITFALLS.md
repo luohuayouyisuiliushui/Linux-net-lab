@@ -567,6 +567,29 @@ if(NET_SEND_HIGH_WATER > 0 &&
 把阈值设成 0 时同样代码不再触发，说明是这条判断起的作用。
 
 
+## 24. `--max-conn` 与 `RLIMIT_NOFILE` 脱节，连接被静默丢弃
+
+**现象**：`ulimit -n 64` 下用 `--max-conn 1000` 启动，100 条连接全部 connect 成功，
+但 45 条立刻收到 EOF/RST，55 条连上后永远没有任何事件；服务端日志除启动行外一个字都没有。
+比"拒绝连接"更难查：客户端认为连上了，只是服务端永远不回。
+
+**根因**：`--max-conn` 只是连接表上限，真正的天花板是进程 fd 上限。accept 在 EMFILE 时
+会走"摘空 accept 队列、丢弃新连接"的兜底路径，但这条路原来完全不打日志；同时配置里
+仍然写着 `max_conn=1000`，配置值与实际能力完全脱节。
+
+**修法**：
+1) 启动时 `getrlimit(RLIMIT_NOFILE)`，`max_conn > rlim_cur - kFdReserve` 时收敛到 fd 能
+   支撑的值并告警；`--max-conn 0`（不限制）也打印真实天花板。预留 16 个描述符给
+   epoll/eventfd/监听/定时器/预留 fd。
+2) 丢弃新连接统一走 `note_accept_dropped()`，按秒聚合。刷连接时每条一行同步 stderr 会
+   变成事件循环里的 I/O 放大。
+
+**证据**：同样 `ulimit -n 64` + `--max-conn 1000`，现在启动即打印
+"`--max-conn 1000 超过 fd 上限，按 RLIMIT_NOFILE=64 收敛为 48`"；100 条连接变成 48 条存活、
+52 条立刻 EOF，并出现"连接数已达上限，约 1s 内丢弃 N 条新连接"。
+`--max-conn 0` 下耗尽 fd 时打印"fd 耗尽（EMFILE/ENFILE），已摘空 accept 队列"。
+
+
 ## 附：尚未修复的已知隐患
 
 | 隐患 | 位置 | 触发条件 | 影响 |

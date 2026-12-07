@@ -152,6 +152,19 @@ void EpollServer::drain_outgoing(int budget_ms) {
         conn->drain_until(deadline);
 }
 
+// 丢弃新连接时不能每条打一行：刷连接时 cerr 会变成事件循环里的同步 I/O 放大。
+// 这里按秒聚合，每秒最多一行，带上这一秒丢了多条。
+void EpollServer::note_accept_dropped(const char* why, std::size_t count) {
+    dropped_since_log_ += count;
+    const auto now = std::chrono::steady_clock::now();
+    if(now - last_drop_log_ < std::chrono::seconds(1)) return;
+    std::cerr << "[Server] " << why;
+    if(dropped_since_log_ > 0) std::cerr << "，约 1s 内丢弃 " << dropped_since_log_ << " 条新连接";
+    std::cerr << "（max_conn=" << cfg_.max_connections << "，fd 上限见启动日志）" << std::endl;
+    last_drop_log_ = now;
+    dropped_since_log_ = 0;
+}
+
 void EpollServer::remove_connection(int fd) {
     auto it = connections_.find(fd);
     if(it == connections_.end()) return;
@@ -216,6 +229,7 @@ void EpollServer::handle_new_connection() {
                 // （客户端 connect 成功，然后永远收不到任何响应）。
                 // 这里不接管这些连接：accept 到就 close，对端立刻收到 RST/FIN。
                 idle_fd_.reset();
+                std::size_t drained = 0;
                 while(true) {
                     int rejected = ::accept4(listen_fd_.get(), nullptr, nullptr,
                                              SOCK_NONBLOCK | SOCK_CLOEXEC);
@@ -226,11 +240,13 @@ void EpollServer::handle_new_connection() {
                         break;
                     }
                     ::close(rejected);   // 每轮用完即还，腾出的槽位供下一次 accept
+                    ++drained;
                 }
                 idle_fd_.reset(::open("/dev/null", O_RDONLY | O_CLOEXEC));
                 if(idle_fd_.get() < 0)
                     std::cerr << "[Server] 警告: 预留 fd 重建失败（" << std::strerror(errno)
                               << "），后续连接释放时会重试" << std::endl;
+                note_accept_dropped("fd 耗尽（EMFILE/ENFILE），已摘空 accept 队列", drained);
                 return;   // fd 已耗尽，本轮不再 accept
             }
             std::perror("accept");
@@ -239,8 +255,7 @@ void EpollServer::handle_new_connection() {
 
         // 连接数上限：超过直接关掉，不进入连接表
         if(cfg_.max_connections > 0 && connections_.size() >= cfg_.max_connections) {
-            std::cerr << "[Server] 连接数已达上限 " << cfg_.max_connections
-                      << "，拒绝新连接 FD=" << conn_fd << std::endl;
+            note_accept_dropped("连接数已达上限");
             ::close(conn_fd);
             continue;
         }
@@ -253,7 +268,18 @@ void EpollServer::handle_new_connection() {
                               << " len=" << msg.payload.size()
                               << " Payload=" << log_safe(msg.payload) << std::endl;
                 }
-                handler_(c, msg);
+                // 业务异常的隔离边界：handler 是外部注入的代码，抛一次异常不能把整个
+                // 事件循环带走（否则一个 handler bug 会杀掉全部连接）。只断当前这条。
+                try {
+                    handler_(c, msg);
+                } catch(const std::exception& e) {
+                    std::cerr << "[Server] 业务回调抛异常: " << e.what()
+                              << "，断开 FD=" << c.fd() << std::endl;
+                    c.force_close();
+                } catch(...) {
+                    std::cerr << "[Server] 业务回调抛未知异常，断开 FD=" << c.fd() << std::endl;
+                    c.force_close();
+                }
             },
             [this](int fd) { this->remove_connection(fd); },
             cfg_.send_high_water);

@@ -14,6 +14,7 @@
 #include <netinet/in.h>
 #include <stdexcept>
 #include <string>
+#include <sys/resource.h>
 #include <variant>
 #include <vector>
 
@@ -64,7 +65,7 @@ static const OptSpec kOpts[] = {
     {"port",         'p', Arg::Num,  "port",            "监听端口",                    1,       65535,    &ServerConfig::port,           nullptr},
     {"backlog",      'b', Arg::Num,  "backlog",         "listen 队列长度",              1,       65535,    &ServerConfig::backlog,        nullptr},
     {"high-water",   0,   Arg::Num,  "send_high_water", "单连接发送缓冲高水位（字节，0=关闭）", 0,       1UL << 30, &ServerConfig::send_high_water, nullptr},
-    {"max-conn",     0,   Arg::Num,  "max_connections", "并发连接上限（0=不限制）",      0,       1000000,  &ServerConfig::max_connections, nullptr},
+    {"max-conn",     0,   Arg::Num,  "max_connections", "并发连接上限（0=不限制；非 0 时按 RLIMIT_NOFILE 收敛）", 0, 1000000,  &ServerConfig::max_connections, nullptr},
     {"idle-timeout", 0,   Arg::Num,  "idle_timeout",    "空闲连接超时（秒，0=关闭）",     0,       86400,    &ServerConfig::idle_timeout,   nullptr},
     {"timer-tick",   0,   Arg::Num,  "timer_tick",      "空闲扫描周期（秒，超时最多滞后一个周期）", 1,  3600,     &ServerConfig::timer_tick,     nullptr},
     {"verbose",      0,   Arg::Flag, "verbose",         "打印逐包日志",                 0,       0,        &ServerConfig::verbose,        nullptr},
@@ -93,6 +94,40 @@ static bool parse_num(const char* text, unsigned long low, unsigned long high, u
 static bool is_ipv4_literal(const char* text) {
     struct in_addr a{};
     return text && ::inet_pton(AF_INET, text, &a) == 1;
+}
+
+// --max-conn 是应用层上限，真正的天花板是 RLIMIT_NOFILE。不收敛的话，配 10000、ulimit 1024
+// 时启动照样成功，之后每条新连接 accept 后立刻被丢掉，现场表现是"能连上但不回显"且日志全静默
+// （实测见 PITFALLS 第 24 条）。这里把上限压到 fd 能支撑的范围，并明确告警。
+// 返回 false 表示 fd 上限小到连服务都起不来，main 按命令行错误退出。
+static bool apply_fd_limit(ServerConfig& cfg) {
+    struct rlimit rl{};
+    if(::getrlimit(RLIMIT_NOFILE, &rl) < 0) {
+        cerr << "[Main] 警告: getrlimit(RLIMIT_NOFILE) 失败（" << std::strerror(errno)
+             << "），--max-conn 不按 fd 上限收敛\n";
+        return true;
+    }
+    if(rl.rlim_cur == RLIM_INFINITY) return true;
+
+    const auto hard   = static_cast<unsigned long long>(rl.rlim_cur);
+    const auto usable = hard > kFdReserve ? hard - kFdReserve : 0ULL;
+
+    if(cfg.max_connections == 0) {   // 不限制：仍受 fd 约束，至少把真实天花板说清楚
+        cerr << "[Main] 提示: --max-conn 0（不限制）仍受 RLIMIT_NOFILE=" << hard
+             << " 约束，实际并发连接上限约 " << usable << "\n";
+        return true;
+    }
+    if(static_cast<unsigned long long>(cfg.max_connections) <= usable) return true;
+    if(usable < 8) {
+        cerr << "[Main] 错误: RLIMIT_NOFILE=" << hard << " 太小（预留 " << kFdReserve
+             << " 个描述符后不足 8 个），请先 ulimit -n 再启动\n";
+        return false;
+    }
+    cerr << "[Main] 警告: --max-conn " << cfg.max_connections << " 超过 fd 上限，按 RLIMIT_NOFILE="
+         << hard << " 收敛为 " << usable << "（预留 " << kFdReserve
+         << " 个给 epoll/eventfd/监听/定时器/预留 fd）\n";
+    cfg.max_connections = static_cast<std::size_t>(usable);
+    return true;
 }
 
 static unsigned long field_get(const ServerConfig& cfg, const FieldRef& f) {
@@ -282,6 +317,10 @@ int main(int argc, char* argv[]) {
              << cfg.send_high_water << "\n";
         return 2;
     }
+
+    // --max-conn 不能超过 fd 上限，否则连接会被 accept 后静默丢掉（见 PITFALLS 第 24 条）。
+    // 收敛结果直接写回 cfg，后面启动日志与 Server 用的是同一个值。
+    if(!apply_fd_limit(cfg)) return 2;
 
     // 对端提前关闭时 write/send 的默认动作是 SIGPIPE 杀进程。
     // 数据面已经用 MSG_NOSIGNAL 兜住，这里再关一次是为了将来新增写路径时不会踩坑。

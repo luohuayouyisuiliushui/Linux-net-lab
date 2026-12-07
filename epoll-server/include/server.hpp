@@ -4,6 +4,8 @@
 #include "eventloop.hpp"
 #include "framecodec.hpp"
 #include "uniquefd.hpp"
+#include <chrono>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <unordered_map>
@@ -34,6 +36,8 @@ private:
     void remove_connection(int fd);
     void close_idle_connections();
     void drain_outgoing(int budget_ms);
+    // 丢弃新连接的统一出口：按秒限速，避免被刷连接时日志把事件循环拖死
+    void note_accept_dropped(const char* why, std::size_t count = 1);
 
     ServerConfig cfg_;                  // 必须最先声明：后续成员的初始化会读它
     EventLoop main_loop_;
@@ -44,6 +48,8 @@ private:
     std::unique_ptr<Channel> timer_channel_;
     BusinessHandler handler_;
     UniqueFd idle_fd_;                  // EMFILE 时预留的 fd
+    std::size_t dropped_since_log_ = 0; // 上次告警后丢弃的新连接数
+    std::chrono::steady_clock::time_point last_drop_log_{};
 };
 
 } // namespace net

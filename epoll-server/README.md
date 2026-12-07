@@ -77,7 +77,7 @@ make run ARGS="-p 2222"
 | `-p, --port <n>` | 监听端口 1..65535 | 2222 |
 | `-b, --backlog <n>` | listen 队列长度 1..65535 | 128 |
 | `--high-water <n>` | 单连接发送缓冲高水位（字节），0 = 关闭 | 1048576 |
-| `--max-conn <n>` | 并发连接上限，0 = 不限制 | 10000 |
+| `--max-conn <n>` | 并发连接上限，0 = 不限制；非 0 时按 `RLIMIT_NOFILE` 收敛 | 10000 |
 | `--idle-timeout <n>` | 空闲连接超时（秒），0 = 关闭 | 300 |
 | `--timer-tick <n>` | 空闲扫描周期（秒），必须 ≥ 1 | 10 |
 | `--verbose` | 打印逐包日志 | 关 |
@@ -177,7 +177,11 @@ void operator()(Connection& conn, const FrameCodec::ParsedMessage& msg) const {
 |---|---|---|---|
 | 发送缓冲高水位 | `--high-water` | 1 MiB | 对端只发不收导致积压超限时，判为慢客户端并断开 |
 | 连接数上限 | `--max-conn` | 10000 | 超限时直接 `close` 新连接，不进入连接表 |
+| fd 上限 | `RLIMIT_NOFILE` | 系统 | 启动时把 `--max-conn` 收敛到 fd 能支撑的范围并告警；运行期 `EMFILE` 时摘空 accept 队列、丢弃新连接 |
 | 空闲连接超时 | `--idle-timeout` | 300 秒 | 由 `timerfd` 周期扫描，超时连接直接关闭 |
+
+丢弃新连接的日志按 1 秒聚合（`[Server] ... 约 1s 内丢弃 N 条新连接`），
+刷连接时不会因为每条一行同步 stderr 把事件循环拖慢。
 
 `timerfd` 周期为 `--timer-tick`（默认 10 秒）。选它而不是时间轮，是因为
 扫描一万条连接只需几十微秒，而时间轮的槽位维护与级联在连接数不到十万级时

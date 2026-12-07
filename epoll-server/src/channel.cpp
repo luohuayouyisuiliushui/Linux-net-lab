@@ -39,6 +39,13 @@ void Channel::handle_events() {
     if(revents_ & (EPOLLERR | EPOLLIN | EPOLLRDHUP | EPOLLHUP)) {
         if(read_cb_) {
             read_cb_();
+            // 兜底：EPOLLERR/EPOLLHUP 下 recv 理论上可能只返回 EAGAIN（错误已被别处消费），
+            // 读回调没收尾时这条连接会一直挂到空闲超时。不含 EPOLLRDHUP：
+            // 半关闭是正常路径，close_after_flush_ 还要靠 EPOLLOUT 把积压发完。
+            if((revents_ & (EPOLLERR | EPOLLHUP)) && !is_none_event()) {
+                if(close_cb_) close_cb_();
+                return;
+            }
         } else if(revents_ & (EPOLLERR | EPOLLRDHUP | EPOLLHUP)) {
             if(close_cb_) close_cb_();
             return;

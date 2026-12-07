@@ -29,15 +29,20 @@ public:
     static constexpr uint16_t MAX_BODY_LEN  = static_cast<uint16_t>(kMaxBodyLen);   // 见 config.hpp
     static constexpr size_t   HEADER_SIZE   = 8;   // protocol(1) + type(1) + length(2) + seq(4)
 
-    // 把 Header 序列化成 8 字节网络序（echo 原样回显时用）
-    static std::string serialize_header(const Header& hdr) {
-        std::string out(HEADER_SIZE, '\0');
+    // 把 Header 写进调用方给的 8 字节缓冲区（热路径用栈数组，避免每帧一次堆分配）
+    static void write_header(const Header& hdr, char* out) {
         out[0] = static_cast<char>(hdr.protocol);
         out[1] = static_cast<char>(hdr.type);
         uint16_t net_len = htons(hdr.length);
         uint32_t net_seq = htonl(hdr.seq_id);
-        std::memcpy(&out[2], &net_len, sizeof(net_len));
-        std::memcpy(&out[4], &net_seq, sizeof(net_seq));
+        std::memcpy(out + 2, &net_len, sizeof(net_len));
+        std::memcpy(out + 4, &net_seq, sizeof(net_seq));
+    }
+
+    // 便利版：需要 std::string 的场合（测试拼包）用这个，与 write_header 同一份实现
+    static std::string serialize_header(const Header& hdr) {
+        std::string out(HEADER_SIZE, '\0');
+        write_header(hdr, out.data());
         return out;
     }
 

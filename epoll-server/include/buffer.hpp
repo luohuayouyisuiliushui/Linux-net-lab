@@ -2,6 +2,7 @@
 #include "config.hpp"
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -47,6 +48,8 @@ private:
         // 只扩不缩会把峰值容量永久钉住：实测一条连接积压过 12 MB 后，
         // 排空后仍常驻约 9.5 MB RSS，直到连接断开。排空时换回初始容量，
         // 频次是"每次排空一次"，代价只有一次小分配。
+        // 走到这里 readable 恒为 0（retrieve 全消费才调用），所以收缩不拷贝任何数据；
+        // 反复"积压—读空"的连接每次只多一次 1KB 分配，再积压仍按 2 倍几何扩容，摊还线性。
         if(buffer_.size() > 8 * kBufferInitSize)
             std::vector<char>(kBufferInitSize).swap(buffer_);
     }
@@ -61,9 +64,9 @@ private:
         // 尾部不够时先看"尾部剩余 + 已被读掉的头部"能否容纳；能则把存活数据搬到 0 处
         if(writable_bytes() + read_index_ >= len) {
             std::size_t readable = readable_bytes();
-            // 目标区间起点恒小于源区间起点（read_index_ > 0），前向拷贝不会覆盖未读数据
-            std::copy(buffer_.data() + read_index_, buffer_.data() + write_index_,
-                      buffer_.data());
+            // 必须用 memmove：read_index_ < readable 时源区间与目标区间重叠，
+            // std::copy 对重叠区间是 UB（libstdc++ 对 char* 恰好转发 memmove 才没出事）。
+            std::memmove(buffer_.data(), buffer_.data() + read_index_, readable);
             read_index_ = 0;
             write_index_ = readable;
         } else {

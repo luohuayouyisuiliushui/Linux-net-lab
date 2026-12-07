@@ -41,8 +41,10 @@ void Connection::send_frame(const FrameCodec::Header& hdr, const std::string& pa
     // 帧头长度以 payload 为准，不信任调用方填的 hdr.length：
     // 两者不一致时会把「自己解析器都判非法的帧」发出去，对端按 header 里的
     // length 等数据，帧边界直接错位（实测：hdr.length=3 + 2 字节 body）。
-    if(payload.size() > kMaxBodyLen) {
-        std::cerr << "[Connection] 请求发送 " << payload.size() << " 字节 body，超过协议上限 "
+    // 空 body 同样要拦：codec 的 parse_header 拒绝 length == 0，
+    // 这里若放行，换个 handler 发空帧就会发出一个自己都判非法的帧，严格对端直接断连。
+    if(payload.empty() || payload.size() > kMaxBodyLen) {
+        std::cerr << "[Connection] 请求发送 " << payload.size() << " 字节 body，超出协议允许的 1~"
                   << kMaxBodyLen << "，拒绝并断开 FD=" << fd_.get() << std::endl;
         handle_close();
         return;
@@ -62,9 +64,12 @@ void Connection::send_frame(const FrameCodec::Header& hdr, const std::string& pa
         return;
     }
 
-    // 头与 body 直接进发送缓冲：不拼中间 packet 字符串，少一次分配与一次整包拷贝
+    // 头与 body 直接进发送缓冲：不拼中间 packet 字符串，少一次分配与一次整包拷贝。
+    // 头写进栈数组而不是 serialize_header 返回的 string，热路径每帧零堆分配。
+    char hdr_bytes[FrameCodec::HEADER_SIZE];
+    FrameCodec::write_header(hdr_out, hdr_bytes);
     bool was_empty = send_buf_.empty();
-    send_buf_.append(FrameCodec::serialize_header(hdr_out));
+    send_buf_.append(hdr_bytes, FrameCodec::HEADER_SIZE);
     send_buf_.append(payload);
     if(was_empty)
         flush_send_buf();
@@ -147,7 +152,8 @@ void Connection::flush_send_buf() {
 }
 
 void Connection::handle_read() {
-    auto guard = shared_from_this();
+    // 与 handle_write 同理：只由 Channel::handle_events 派发，那里已持有 tie_.lock()，
+    // 这里再锁一次 shared_from_this 是每次读事件白付一对原子加减。
     char buf[kReadBufSize];
     while(!closed_) {
         ssize_t n = ::recv(fd_.get(), buf, sizeof(buf), 0);

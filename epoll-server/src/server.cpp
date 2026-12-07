@@ -36,12 +36,22 @@ static std::string log_safe(const std::string& s, std::size_t limit = 64) {
             }
         } else {
             std::size_t len = (ch & 0xE0) == 0xC0 ? 2 : (ch & 0xF0) == 0xE0 ? 3 : (ch & 0xF8) == 0xF0 ? 4 : 0;
-            // 0xC0/0xC1 是过长编码，0xC2 是 C1 控制区，都不放行
-            bool shareable = (len == 2) ? ch >= 0xC3 : len >= 3;
+            // 0xC0/0xC1 是过长编码，0xC2 是 C1 控制区，0xF5..0xFF 超出 U+10FFFF，都不放行
+            bool shareable = (len == 2) ? ch >= 0xC3 : (len >= 3 && ch <= 0xF4);
             if(shareable && i + len <= s.size()) {
                 bool valid = true;
                 for(std::size_t k = 1; k < len; ++k)
                     if((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) { valid = false; break; }
+                // 续字节落在 0x80..0xBF 还不够：首字节限定了第二字节的合法区间，
+                // 否则会放行过长编码（E0 80..9F、F0 80..8F）、UTF-16 代理项（ED A0..BF）
+                // 和超出 U+10FFFF 的码点（F4 90..BF）。
+                if(valid) {
+                    unsigned char c2 = static_cast<unsigned char>(s[i + 1]);
+                    if(ch == 0xE0)      valid = c2 >= 0xA0;
+                    else if(ch == 0xED) valid = c2 <= 0x9F;
+                    else if(ch == 0xF0) valid = c2 >= 0x90;
+                    else if(ch == 0xF4) valid = c2 <= 0x8F;
+                }
                 if(valid) {
                     out.append(s, i, len);
                     ++produced; i += len;

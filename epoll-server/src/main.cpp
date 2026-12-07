@@ -2,6 +2,7 @@
 #include "handlers.hpp"
 #include "server.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -179,9 +180,15 @@ static void dump_config(const ServerConfig& cfg) {
 
 // 信号处理里只能碰 async-signal-safe 的东西：stop() 内部只有 atomic store + write(eventfd)。
 // g_server 必须在 server 对象析构前清空，否则 catch 路径下晚到的信号会打到野指针上。
-static EpollServer* g_server = nullptr;
+// 用 lock-free atomic 而不是裸指针：POSIX 只允许 volatile sig_atomic_t，
+// C++ 额外允许无锁 atomic 在信号处理里读写，裸指针读写严格来说不在允许范围内。
+static std::atomic<EpollServer*> g_server{nullptr};
+static_assert(std::atomic<EpollServer*>::is_always_lock_free,
+              "信号处理里访问 g_server 要求无锁 atomic");
 
-static void on_signal(int) { if(g_server) g_server->stop(); }
+static void on_signal(int) {
+    if(auto* s = g_server.load(std::memory_order_relaxed)) s->stop();
+}
 
 int main(int argc, char* argv[]) {
     ServerConfig cfg;
@@ -232,6 +239,13 @@ int main(int argc, char* argv[]) {
         return 2;
     }
 
+    // dump 要能打印"当前这套参数原样"，包括不合法的组合：它的用途就是排查配置，
+    // 放在交叉校验之后会让 --high-water 100 --dump-config 直接报错退出，什么都看不到。
+    if(g_dump) {
+        dump_config(cfg);
+        return 0;
+    }
+
     // 高水位小于一帧时，每条连接发第一帧就会被判定为慢客户端断开（实测：发 1 帧即 EOF）。
     // 这种配置只会让人以为"服务端随机断连"，启动前直接拦掉。
     const unsigned long one_frame = FrameCodec::HEADER_SIZE + kMaxBodyLen;
@@ -240,11 +254,6 @@ int main(int argc, char* argv[]) {
              << "（一帧大小 = 8 字节头 + " << kMaxBodyLen << " 字节 body），收到 "
              << cfg.send_high_water << "\n";
         return 2;
-    }
-
-    if(g_dump) {
-        dump_config(cfg);
-        return 0;
     }
 
     // 对端提前关闭时 write/send 的默认动作是 SIGPIPE 杀进程。

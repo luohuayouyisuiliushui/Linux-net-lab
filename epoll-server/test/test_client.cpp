@@ -245,6 +245,23 @@ static void test_buffer_compaction() {
     CHECK(got == string(2, 'A') + string(10, 'B'));   // 顺序与内容都必须对
 }
 
+static void test_buffer_compaction_overlap() {
+    case_begin("buffer: 搬移时源/目标重叠（read_index_ < 可读长度）");
+    // 容量 16：写 14 读 2 → read_index_=2、可读 12、尾部剩 2。
+    // 再追加 4：2 + 2 >= 4 走搬移，源 [2,14) 与目标 [0,12) 重叠。
+    // 上面那条 compaction 用例的区间是不重叠的，覆盖不到这里。
+    Buffer b(16);
+    string first;
+    for(int i = 0; i < 14; ++i) first += static_cast<char>('a' + i);
+    b.append(first.data(), 14);
+    b.retrieve(2);
+    CHECK_EQ(b.readable_bytes(), 12u);
+
+    b.append("WXYZ", 4);
+    CHECK_EQ(b.readable_bytes(), 16u);
+    CHECK(string(b.peek(), b.readable_bytes()) == first.substr(2) + "WXYZ");
+}
+
 static void test_buffer_grow() {
     case_begin("buffer: 超出容量时扩容");
     Buffer b(8);
@@ -316,6 +333,19 @@ static void test_codec_serialize_layout() {
     CHECK((unsigned char)s[5] == 0x02);
     CHECK((unsigned char)s[6] == 0x03);
     CHECK((unsigned char)s[7] == 0x04);
+}
+
+static void test_codec_write_header_matches() {
+    case_begin("codec: write_header 与 serialize_header 逐字节一致");
+    // 热路径改用栈数组 + write_header，两者必须是同一份字节布局
+    FrameCodec::Header h;
+    h.protocol = 0x01;
+    h.type     = 0x02;
+    h.length   = 0x0102;
+    h.seq_id   = 0x01020304;
+    char buf[FrameCodec::HEADER_SIZE];
+    FrameCodec::write_header(h, buf);
+    CHECK(string(buf, FrameCodec::HEADER_SIZE) == FrameCodec::serialize_header(h));
 }
 
 static void test_codec_valid_frame() {
@@ -462,6 +492,7 @@ static int run_unit() {
     test_buffer_append_retrieve();
     test_buffer_retrieve_more_than_readable();
     test_buffer_compaction();
+    test_buffer_compaction_overlap();
     test_buffer_grow();
     test_buffer_append_string();
     test_buffer_append_zero();
@@ -469,6 +500,7 @@ static int run_unit() {
 
     printf("=== FrameCodec ===\n");
     test_codec_serialize_layout();
+    test_codec_write_header_matches();
     test_codec_valid_frame();
     test_codec_half_packet();
     test_codec_bad_protocol();

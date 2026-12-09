@@ -637,7 +637,5 @@ if(NET_SEND_HIGH_WATER > 0 &&
 | `Buffer::retrieve(len)` 超长时静默全清 | `buffer.hpp` | 调用方算错长度 | 静默丢数据（当前调用方长度均来自解析结果，安全） |
 | `epoll_wait` 批量事件的 `data.ptr` 是裸指针 | `eventloop.cpp` `loop()` | 同批事件中前者销毁了后者对应的 Channel | 当前架构下连接之间不互相销毁，且 `handle_events` 全程有 `tie_` 钉住，走不到；若将来加"连接间联动"则必须先修 |
 | `recv_buf_` 理论上无上限 | `connection.cpp` | — | 实测被 `MAX_BODY_LEN` 隐式限制（合法头最多攒上限字节即凑齐），**未发现问题** |
-| 停机不执行 `pending_tasks_` | `server.cpp` `run()` | SIGTERM 时恰有 `--read-budget` 续读任务排队 | 客户端已发、未解析的帧不会回显；只保证已生成的回显排空 |
-| `EPOLLERR`/`EPOLLHUP` 兜底强关 | `channel.cpp` `handle_events()` | 同批 `revents` 含 ERR/HUP 且读回调因帧预算提前返回 | 丢弃 `recv_buf_` 未解析帧；对端已 RST/FIN 时回显本就发不出去，实际难触发 |
 
-已修复（原先列在此表，本轮处理）：`EMFILE` 时预留 fd 重建失败现在会告警；停机与 accept 的竞态由 `run_in_loop` 返回 bool 解决；`epoll_ctl` 注册失败由 `Channel::registered()` 检测并关闭连接。
+已修复（原先列在此表，本轮处理）：`EMFILE` 时预留 fd 重建失败现在会告警；停机与 accept 的竞态由 `run_in_loop` 返回 bool 解决；`epoll_ctl` 注册失败由 `Channel::registered()` 检测并关闭连接；停机现在先执行 `pending_tasks_` 里的续读任务再排空回显（`EventLoop::drain_pending_tasks`）；`EPOLLERR`/`EPOLLHUP` 兜底会等 `recv_buf_` 解析完再收尾（`Channel::has_pending_cb_`）。

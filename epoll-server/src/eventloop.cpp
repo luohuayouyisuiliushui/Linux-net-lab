@@ -1,5 +1,6 @@
 #include "eventloop.hpp"
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -44,6 +45,24 @@ void EventLoop::quit() {
     // eventfd 计数溢出才会 EAGAIN，视为已唤醒即可，不报错
     ssize_t n = ::write(wakeup_fd_.get(), &one, sizeof(one));
     (void)n;
+}
+
+void EventLoop::drain_pending_tasks(int max_ms) {
+    if(max_ms <= 0) return;
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(max_ms);
+
+    // 任务可能再次 queue_after_batch（read_budget 用尽时每帧一个续读任务），
+    // 所以边跑边搬，直到队列空或预算到点。每轮结束清 retired_：任务里关掉的
+    // 连接要到本批任务跑完才能析构，和 loop() 的时序保持一致。
+    while(!pending_tasks_.empty() && std::chrono::steady_clock::now() < deadline) {
+        auto tasks = std::move(pending_tasks_);
+        pending_tasks_.clear();
+        for(auto& task : tasks) task();
+        if(!retired_.empty()) retired_.clear();
+    }
+    // 到点仍未跑的任务直接丢弃；捕获的 shared_ptr 在这里释放
+    pending_tasks_.clear();
 }
 
 void EventLoop::loop() {

@@ -22,6 +22,9 @@ public:
     EventLoop& operator=(const EventLoop&) = delete;
 
     void loop();
+    // 停机收尾：把本次批次后排队、尚未执行的续读任务跑完（受 max_ms 约束）。
+    // 返回时 pending_tasks_ 必然为空；未跑完的任务随 EventLoop 析构丢弃。
+    void drain_pending_tasks(int max_ms);
     void update_channel(Channel* channel);
     void quit();
 

@@ -16,6 +16,8 @@ public:
     using ReadCallback  = std::function<void()>;
     using WriteCallback = std::function<void()>;
     using CloseCallback = std::function<void()>;
+    // 读回调返回后是否还有已收未解析的数据（连接层自己判断）。
+    using PendingCallback = std::function<bool()>;
 
     explicit Channel(EventLoop* loop, int fd) : loop_(loop), fd_(fd) {}
     Channel(const Channel&) = delete;
@@ -30,6 +32,7 @@ public:
     void set_read_callback(ReadCallback cb) { read_cb_ = std::move(cb); }
     void set_write_callback(WriteCallback cb) { write_cb_ = std::move(cb); }
     void set_close_callback(CloseCallback cb) { close_cb_ = std::move(cb); }
+    void set_pending_callback(PendingCallback cb) { has_pending_cb_ = std::move(cb); }
 
     bool is_writing() const { return (events_ & EPOLLOUT) != 0; }
     bool is_none_event() const { return events_ == 0; }
@@ -55,6 +58,7 @@ private:
     ReadCallback read_cb_;
     WriteCallback write_cb_;
     CloseCallback close_cb_;
+    PendingCallback has_pending_cb_;
     // owner 的弱引用：handle_events 期间临时锁住 owner，
     // 防止回调里把 Channel 连同 owner 一起销毁后 this 悬空
     std::weak_ptr<void> tie_;

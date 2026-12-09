@@ -142,7 +142,13 @@ void EpollServer::run() {
     // 停机排空：全体连接共享 --drain-ms 总预算，按 5ms 切片轮转（见 drain_outgoing）。
     // 不做这一步的话，signal -> quit -> 对象析构 会把 send_buf_ 里的数据直接丢掉
     // （实测压 4000 帧后停机，客户端只收到 43.6%）。
-    if(cfg_.drain_ms > 0) drain_outgoing(cfg_.drain_ms);
+    if(cfg_.drain_ms > 0) {
+        // 收尾分两步，各自使用一份 --drain-ms 预算：
+        // 1) 先跑完 read-budget 排队的续读任务，把 recv_buf_ 里已收未解析的帧生成回显；
+        // 2) 再按轮转排空发送缓冲。
+        main_loop_.drain_pending_tasks(cfg_.drain_ms);
+        drain_outgoing(cfg_.drain_ms);
+    }
 }
 
 void EpollServer::drain_outgoing(int budget_ms) {

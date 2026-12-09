@@ -43,6 +43,10 @@ void Channel::handle_events() {
             // 读回调没收尾时这条连接会一直挂到空闲超时。不含 EPOLLRDHUP：
             // 半关闭是正常路径，close_after_flush_ 还要靠 EPOLLOUT 把积压发完。
             if((revents_ & (EPOLLERR | EPOLLHUP)) && !is_none_event()) {
+                // 读回调因帧预算提前返回时，recv_buf_ 里可能还有已收未解析的帧。
+                // 此时先不关，让下一轮把缓冲解析完（EPOLLHUP/EPOLLERR 会持续上报）；
+                // 缓冲区已空才真正收尾，避免在读预算边界上丢数据。
+                if(has_pending_cb_ && has_pending_cb_()) return;
                 if(close_cb_) close_cb_();
                 return;
             }

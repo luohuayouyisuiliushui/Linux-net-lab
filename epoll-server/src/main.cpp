@@ -37,7 +37,7 @@ enum class Arg : uint8_t {
     Num,    // 需要参数，按 lo..hi 校验
     Str,    // 需要参数，按字符串规则校验（目前只有 bind_addr）
     Flag,   // 无参数，把 bool 字段置 true
-    Mode    // 无参数，执行一个动作（help / version / dump-config）
+    Mode    // 无参数，执行一个动作（help / dump-config）
 };
 
 struct OptSpec {
@@ -59,7 +59,6 @@ static void usage(const char* prog);
 
 static void act_dump()    { g_dump = true; }
 static void act_help()    { usage(g_prog); exit(0); }
-static void act_version() { printf("%s %s\n", g_prog, kVersion); exit(0); }
 
 static const OptSpec kOpts[] = {
     {"bind-addr",    'a', Arg::Str,  "bind_addr",       "监听地址（点分十进制 IPv4，0.0.0.0=全部网卡）", 0,      0,        FieldRef{},                    nullptr,  &ServerConfig::bind_addr},
@@ -77,7 +76,6 @@ static const OptSpec kOpts[] = {
     {"verbose",      0,   Arg::Flag, "verbose",         "打印逐包日志",                 0,       0,        &ServerConfig::verbose,        nullptr},
     {"dump-config",  0,   Arg::Mode, nullptr,           "打印启动时会生效的配置（max-conn 已按 RLIMIT 收敛）后退出", 0, 0, FieldRef{}, act_dump},
     {"help",         'h', Arg::Mode, nullptr,           "显示本帮助",                   0,       0,        FieldRef{},                    act_help},
-    {"version",      'v', Arg::Mode, nullptr,           "显示版本",                     0,       0,        FieldRef{},                    act_version},
 };
 
 static constexpr size_t kOptCount = sizeof(kOpts) / sizeof(kOpts[0]);

@@ -129,7 +129,6 @@ expect_exit() {
 
 echo "--- 命令行边界 ---"
 expect_exit 0 "$BIN" --help
-expect_exit 0 "$BIN" --version
 expect_exit 0 "$BIN" --port 2401 --dump-config
 expect_exit 0 "$BIN" --bind-addr 127.0.0.1 --dump-config
 expect_exit 0 "$BIN" --verbose --high-water 0 --idle-timeout 0 --dump-config

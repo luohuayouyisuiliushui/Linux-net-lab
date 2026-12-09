@@ -105,7 +105,6 @@ make run ARGS="-p 2222"
 | `--verbose` | 打印逐包日志 | 关 |
 | `--dump-config` | 打印启动时会生效的配置后退出（`max-conn` 已按 `RLIMIT_NOFILE` 收敛） | — |
 | `-h, --help` | 帮助 | — |
-| `-v, --version` | 版本 | — |
 
 只接受选项形式；位置参数（如 `./build/epoll_server 2222 128`）会报错并返回 2。
 
@@ -257,7 +256,7 @@ void operator()(Connection& conn, const FrameCodec::ParsedMessage& msg) const {
 
 **停机排空**：所有连接共享 `--drain-ms` 总预算（默认 200ms），按 5ms 切片轮转（不是"每条 200ms"）。
 10000 条连接同时有积压时，未排完的连接数会写进 stderr，不会假装排空了。`--drain-ms 0` 表示停机时不做排空。
-排空只覆盖**已经生成的回显**；`--read-budget` 用尽时排队但尚未解析的接收帧不保证处理（见 PITFALLS 附表）。
+停机收尾分两步，各自使用一份 `--drain-ms` 预算：先执行 `--read-budget` 排队的续读任务（把 `recv_buf_` 里已收未解析的帧生成回显），再按轮转排空发送缓冲。
 
 验证：
 

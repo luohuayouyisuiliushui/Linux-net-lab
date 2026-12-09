@@ -22,6 +22,7 @@ Connection::Connection(EventLoop* loop, UniqueFd&& fd, MessageCallback msg_cb,
     channel_->set_read_callback([this]() { this->handle_read(); });
     channel_->set_write_callback([this]() { this->handle_write(); });
     channel_->set_close_callback([this]() { this->handle_close(); });
+    channel_->set_pending_callback([this]() { return !recv_buf_.empty(); });
 }
 
 Connection::~Connection() {

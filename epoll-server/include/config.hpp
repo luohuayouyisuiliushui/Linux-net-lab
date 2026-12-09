@@ -49,7 +49,6 @@ inline constexpr std::size_t kReadBufSize    = NET_READ_BUF_SIZE;
 // 每连接收发缓冲区的初始容量：只影响首次分配，不影响布局
 inline constexpr std::size_t kBufferInitSize = 1024;
 
-inline constexpr const char* kVersion = "1.1.0";
 
 // ---- ② 运行期配置的默认值（唯一来源，ServerConfig 从这里取初值）----
 // 监听地址：点分十进制 IPv4。"0.0.0.0" 即 INADDR_ANY（全部网卡），

@@ -17,7 +17,7 @@ echo " 编译器    $(g++ --version | head -1)"
 echo " CPU       $(nproc) 核"
 echo " 口径      服务端单线程；客户端同机 loopback；每模式连跑 5 轮，输出原样保留"
 echo " 注意      C++ 与 Python 的 concurrent 参数顺序相反："
-echo "           C++    concurrent <loops> <conns> <batch>"
+echo "           C++    concurrent <total> <conns> <batch>"
 echo "           Python concurrent <conns> <loops> <batch>"
 echo "================================================================"
 } > "$OUT"
@@ -67,7 +67,7 @@ echo "--- 6. concurrent：50 连接 × 100 loops × 4 batch = 20000 请求 × 5 
 for r in 1 2 3 4 5; do
   echo "" >> "$OUT"
   echo "### concurrent 第 $r 轮" >> "$OUT"
-  ./build/test_client 127.0.0.1 "$PORT" concurrent 100 50 4 >> "$OUT" 2>&1
+  ./build/test_client 127.0.0.1 "$PORT" concurrent 20000 50 4 >> "$OUT" 2>&1
 done
 
 echo "" >> "$OUT"
@@ -78,8 +78,10 @@ kill -TERM "$SRV" 2>/dev/null
 wait "$SRV" 2>/dev/null
 
 echo "" >> "$OUT"
-echo "--- 8. 服务端日志 sanitizer 检查（期望 0）---" >> "$OUT"
-echo "AddressSanitizer/LeakSanitizer/runtime error 计数 = $(grep -cE 'AddressSanitizer|LeakSanitizer|runtime error' logs/baseline-server.log)" >> "$OUT"
+echo "--- 8. sanitizer 检查 ---" >> "$OUT"
+# 基线脚本用的是普通 build，日志里永远不会出现 sanitizer 字符串；
+# 在这里 grep 等于假闸门。ASan 走 make test-asan。
+echo "sanitizer 检查   = 跳过（普通 build；用 make test-asan 跑 ASan/UBSan/LSan）" >> "$OUT"
 echo "高水位告警计数 = $(grep -c '高水位' logs/baseline-server.log)" >> "$OUT"
 
 echo "" >> "$OUT"

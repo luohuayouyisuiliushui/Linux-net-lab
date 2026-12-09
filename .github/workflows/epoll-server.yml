@@ -1,0 +1,42 @@
+name: epoll-server
+
+on:
+  push:
+    paths:
+      - "epoll-server/**"
+      - ".github/workflows/epoll-server.yml"
+  pull_request:
+    paths:
+      - "epoll-server/**"
+      - ".github/workflows/epoll-server.yml"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: epoll-server
+    steps:
+      - uses: actions/checkout@v4
+      - name: 工具链
+        run: g++ --version && make --version | head -1 && python3 --version
+      - name: 构建（-Wall -Wextra）
+        run: make -j4
+      - name: 单元测试
+        run: make unit
+      - name: 端到端
+        run: make test
+      - name: 过载 / 背压 / 停机
+        run: make test-overload
+      - name: ASan + UBSan + LSan
+        run: make test-asan
+
+  unit-matrix:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: epoll-server
+    steps:
+      - uses: actions/checkout@v4
+      - name: 编译期上限 64 / 1024 / 65535
+        run: make unit-matrix

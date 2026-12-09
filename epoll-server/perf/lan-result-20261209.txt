@@ -1,0 +1,39 @@
+多机压测结果
+时间    : 2026-12-09 05:17:42 UTC
+目标    : 172.27.145.122:19190
+客户端  : Linux 6.18.33.2-microsoft-standard-WSL2 / g++ (GCC) 12.5.0
+
+=== edge：协议边界 + 200 次突发建连 ===
+[edge] seq 原样回显: PASS (seq=4242 type=1)
+[edge] 非法协议断开: PASS
+[edge] 非法 type 断开: PASS
+[edge] 半包拼帧: PASS
+[edge] 逐字节半包: PASS
+[edge] 非法长度(len=0) 断开: PASS
+[edge] 非法长度(len>MAX) 断开: PASS
+[edge] 半关闭回显: PASS (908/908 bytes)
+[edge] 突发建连: PASS (200/200 次建连即关)
+EDGE-DONE fail=0
+
+=== seq：单连接一问一答 5000 次 ===
+
+========== seq ==========
+[seq] 计划 5000  成功 5000  失败 0
+[seq] 耗时 32.9163 s  吞吐 151 req/s
+[seq] RTT 平均 6.57858ms  p95 9.64193ms  p99 14.5605ms
+==============================
+
+=== pipeline：单连接连发 200000 帧 ===
+
+========== pipeline ==========
+[pipeline] 计划 200000  成功 200000  失败 0
+[pipeline] 耗时 0.430003 s  吞吐 465112 req/s
+==============================
+
+=== concurrent：50 连接 x 100 loops x 4 batch = 20000 请求 ===
+
+========== concurrent ==========
+[concurrent] 计划 20000  成功 20000  失败 0
+[concurrent] 耗时 6.15864 s  吞吐 3247 req/s
+[concurrent] RTT 平均 61.0175ms  p95 64.7455ms  p99 76.9776ms
+==============================

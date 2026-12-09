@@ -56,7 +56,8 @@ wait "$SRV" 2>/dev/null
 
 echo "" >> "$OUT"
 echo "--- D. sanitizer / 高水位检查 ---" >> "$OUT"
-echo "sanitizer 计数 = $(grep -cE 'AddressSanitizer|LeakSanitizer|runtime error' logs/baseline-r2-server.log)" >> "$OUT"
+# 普通 build 的日志里不会有 sanitizer 字符串，grep 它等于假闸门；ASan 走 make test-asan。
+echo "sanitizer 检查 = 跳过（普通 build；用 make test-asan 跑 ASan/UBSan/LSan）" >> "$OUT"
 echo "高水位告警   = $(grep -c '高水位' logs/baseline-r2-server.log)" >> "$OUT"
 
 echo "" >> "$OUT"

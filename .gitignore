@@ -58,6 +58,16 @@ vgcore.*
 /epoll-server/uftrace.data/
 /epoll-server/uftrace.data.old/
 /epoll-server/uftrace.prof/
+
+# 覆盖率与 Python 缓存 [12-09]
+*.gcda
+*.gcno
+*.gcov
+__pycache__/
+*.pyc
+
+# 多机压测客户端分发包（由 dist/lan-client/ 打包，不入库）[12-09]
+/epoll-server/dist/
 # out.txt 是 uftrace report 的平表输出，已被 perf/report.txt 取代 [12-09]
 /out.txt
 

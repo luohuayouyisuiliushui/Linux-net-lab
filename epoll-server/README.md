@@ -9,8 +9,13 @@
 - **ET + 非阻塞**：所有 fd 设为 `O_NONBLOCK`，读写循环到 `EAGAIN` 为止
 - **RAII 生命周期**：`UniqueFd` 管 fd，`shared_ptr` + `enable_shared_from_this` 管连接，`weak_ptr` 钉住回调期间的对象
 - **双游标缓冲区**：`read_index_`/`write_index_` 只前进，避免 `erase(0,n)` 的 O(N) 搬移
-- **优雅停机**：`SIGINT`/`SIGTERM` 触发有序退出，不丢未发出的回显
+- **优雅停机**：`SIGINT`/`SIGTERM` 触发有序退出，所有连接共享 `--drain-ms` 排空预算（默认 200ms）、按 5ms 切片轮转，
+  未排完的连接数会写进停机日志
 - **过载保护**：发送缓冲高水位断开慢客户端、连接数上限、空闲连接超时回收
+- **公平性**：`--read-budget` 限制单次读事件处理的帧数（默认 256），
+  一条快速发送的连接不会把事件循环和定时器饿住；accept 同样有 64 条/事件的预算
+- **可观测性**：`--stats-interval` 周期打印连接数/接受/关闭/丢弃/EMFILE/待发字节
+- **跨机延迟可测**：`--tcp-nodelay` 对新连接关闭 Nagle（默认关，保持既有吞吐读数可比）
 - **业务可替换**：Server 只做网络接入，收到帧后交给注入的 handler；
   换 echo / 广播 / 别的协议只需换 handler，不动网络层
 - **参数可调**：编译期 `-D` 宏 + 运行期命令行
@@ -40,7 +45,10 @@
 ├── test/                 测试
 │   ├── test_client.cpp     C++ 客户端（ping / seq / pipeline / concurrent / edge / unit）
 │   ├── test_client.py      Python 客户端（seq / pipeline / concurrent / edge，逐字段校验）
-│   └── run_tests.sh        end-to-end 测试脚本
+│   ├── run_tests.sh        端到端：随机空闲端口、进程存活/退出码断言
+│   ├── run_overload.sh     过载与停机路径：idle/max-conn/high-water/EMFILE/排空/fd 对账
+│   └── overload_probe.py   上面这些场景的客户端探针
+├── perf/                 性能基线与 uftrace 产物
 ├── logs/                 运行日志（不入库）
 └── build/                构建产物（不入库）
 ```
@@ -52,7 +60,12 @@
 ```sh
 make            # 编译服务端与测试客户端到 build/
 make unit       # 单元测试（Buffer / FrameCodec，不需要服务端）
+make unit-matrix # 同一套单测在 MAX_BODY_LEN=64/1024/65535 下各跑一遍
 make asan       # ASan+UBSan 版本 -> build-asan/
+make test       # 端到端（随机空闲端口）
+make test-overload # 过载 / 背压 / 停机 / 日志转义 / fd 对账
+make test-asan  # ASan+UBSan+LSan 下跑单测与端到端（sanitizer 闸门只在这里生效）
+make check      # test + test-overload + test-asan
 make clean      # 清理构建产物
 make help       # 显示可调参数当前值
 ```
@@ -79,30 +92,58 @@ make run ARGS="-p 2222"
 | `--high-water <n>` | 单连接发送缓冲高水位（字节），0 = 关闭 | 1048576 |
 | `--max-conn <n>` | 并发连接上限，0 = 不限制；非 0 时按 `RLIMIT_NOFILE` 收敛 | 10000 |
 | `--idle-timeout <n>` | 空闲连接超时（秒），0 = 关闭 | 300 |
-| `--timer-tick <n>` | 空闲扫描周期（秒），必须 ≥ 1 | 10 |
+| `--timer-tick <n>` | 空闲扫描 / 统计周期（秒），必须 ≥ 1 | 10 |
+| `--drain-ms <n>` | 停机时全体连接的排空总预算（毫秒），0 = 不排空 | 200 |
+| `--read-budget <n>` | 单次读事件最多处理帧数，0 = 不限；防单连接饿死其它连接 | 256 |
+| `--stats-interval <n>` | 每 N 秒打印一行运行期统计，0 = 关闭；精度受 `--timer-tick` 限制 | 0 |
+| `--tcp-nodelay` | 对新连接设置 `TCP_NODELAY`（关闭 Nagle），跨机延迟测试时打开 | 关 |
 | `--verbose` | 打印逐包日志 | 关 |
-| `--dump-config` | 打印当前生效配置后退出，不启动服务 | — |
+| `--dump-config` | 打印启动时会生效的配置后退出（`max-conn` 已按 `RLIMIT_NOFILE` 收敛） | — |
 | `-h, --help` | 帮助 | — |
 | `-v, --version` | 版本 | — |
 
 只接受选项形式；位置参数（如 `./build/epoll_server 2222 128`）会报错并返回 2。
+
+`--tcp-nodelay` 的实测差异（同机 loopback，`concurrent 20000 50 4`）：
+关闭 4,585 req/s / RTT 43.6 ms；打开 81,052 req/s / RTT 2.45 ms。
+43 ms 是 Nagle + delayed ACK 的典型值，不是网络延迟；跨机测试建议打开。
 
 退出码：`0` 正常，`2` 命令行用法错误，`1` 运行期异常。
 
 ## 测试
 
 ```sh
-make test      # 单元测试 + 端到端全量
-make unit      # 只跑单元测试（毫秒级，不需要服务端）
+make test          # 端到端：随机空闲端口 + 进程存活/退出码断言
+make unit          # 只跑单元测试（毫秒级，不需要服务端）
+make test-overload # 过载/背压/停机/EMFILE/fd 对账
+make test-asan     # ASan+UBSan+LSan 下跑单测与端到端
+make check         # 上面三项全跑
 ```
 
-`make unit` 覆盖 `Buffer` 的游标推进、搬移、扩容、长循环，以及 `FrameCodec` 的字节序、半包、非法 protocol/type/length、粘性失败、多帧连续解析，共 2000+ 断言。
+`make unit` 覆盖 `Buffer` 的游标推进、搬移、扩容、长循环，以及 `FrameCodec` 的字节序、半包、非法 protocol/type/length、粘性失败、多帧连续解析，共 2000+ 断言。`MAX_BODY_LEN=65535` 时 `uint16_t` 表达不了 `MAX+1`，超限用例会显式 SKIP 而不是退化成 `length==0`（`make unit-matrix` 会跑 64/1024/65535 三档）。
 
-`make test` 先跑单元测试（`test_client unit`），再启动服务端、等待端口就绪、
-依次跑 C++ 与 Python 的四种网络模式，最后检查日志中是否有 sanitizer 报错。
+`make test` 有三条硬约束，防止"假绿"：
 
-最近一次完整验收的原始读数（构建、单测、端到端、ASan、fd 对账、背压两条路径）
-记录在 [test.log](test.log)。
+- 没指定 `-p` 时随机挑空闲端口；端口被占直接失败，不会在别人的服务端上跑；
+- 每轮等待都先 `kill -0` 自己启动的进程，进程死了立刻失败并打印它的 stderr；
+- 结束断言服务端收到 SIGTERM 后 `exit 0`；整轮用 `timeout` 包住，挂死算失败而不是永久等待。
+
+sanitizer 检查只在 `make test-asan` 生效：普通 build 的日志里永远不会出现 sanitizer 字符串，在普通 build 上 grep 是假闸门。
+
+`make test-overload` 把原先只存在于 `test.log` 的手工探针脚本化：idle 回收、`--max-conn`、高水位断开、
+`--high-water 0` 下的 EPOLLOUT 续传（4MB 积压一帧不丢）、`--verbose` 日志转义、
+4000 帧积压后 SIGTERM 排空、`--read-budget 1` 的 pipeline 20000 帧回归、`--stats-interval` 统计行、
+200 次建连 fd 对账、`ulimit -n 40` + `--max-conn 0` 的 EMFILE 摘队列。
+
+历史验收记录 [test.log](test.log) 对应 `ca3b10f`，只作历史参照；当前 HEAD 的原始读数见
+[test/acceptance-20261209.log](test/acceptance-20261209.log)。
+
+**口径**：`make test` 里打印的吞吐/RTT 只用于判断用例是否跑通，不作为性能读数——
+它们用的是短窗口（如 pipeline 500 约 1ms），受调度抖动影响可达数倍。性能只认
+[perf/baseline-20261209-r2.txt](perf/baseline-20261209-r2.txt)（5 轮中位数）。
+多机测试仍然需要第二台机器：`perf/setup-lan-test.ps1`（Windows 侧端口转发）+
+`test/lan_test.bat`（对端双击）是当前的手工入口，尚未自动化，且经 portproxy 转发时
+服务端看到的源 IP 全是网关，不能用来测 per-IP 行为。
 
 单元测试与网络用例在同一个可执行文件里，用模式区分：`test_client unit` 只跑内部断言，
 不需要地址与端口。
@@ -183,19 +224,35 @@ void operator()(Connection& conn, const FrameCodec::ParsedMessage& msg) const {
 丢弃新连接的日志按 1 秒聚合（`[Server] ... 约 1s 内丢弃 N 条新连接`），
 刷连接时不会因为每条一行同步 stderr 把事件循环拖慢。
 
-`timerfd` 周期为 `--timer-tick`（默认 10 秒）。选它而不是时间轮，是因为
-扫描一万条连接只需几十微秒，而时间轮的槽位维护与级联在连接数不到十万级时
-没有收益。
+**内存量级**：单连接最坏 = 用户态 `2 × high-water`（`Buffer` 几何扩容）+ 内核发送队列。
+实测 `--high-water 1032`、对端 `SO_RCVBUF=1024` 时，用户态阈值触发前内核先吸收了
+2390 × 1008 B ≈ 2.39 MB。默认配置 `10000 × (2 MiB + ~4 MiB) ≈ 58 GiB` 是理论最坏、
+不是常驻；启动时会打印这条提示。压内存就调 `--max-conn` / `--high-water`，当前没有跨连接的
+全局发送缓冲预算。
 
-验证方式（用较小的阈值便于复现）：
+**公平性**：`--read-budget`（默认 256 帧）限制单次读事件的处理量，用完把续读排到本批事件之后，
+其它连接与定时器先得到服务；accept 也有 64 条/事件的预算，连接风暴不会把已有连接饿住。
 
-```sh
-./build/epoll_server --high-water 0            # 关闭高水位，观察 Send-Q 与 CPU
-./build/epoll_server --idle-timeout 2 --timer-tick 1   # 空闲超时
-./build/epoll_server --max-conn 3              # 连接数上限
+**运行期统计**：`--stats-interval 1 --timer-tick 1` 会每秒输出一行：
+
+```
+[Stats] conns=42 accepted=1000 closed=958 idle_closed=3 rejected=12 emfile=0 send_buf=0
 ```
 
-两条背压路径的实测读数见 [test.log](test.log)。
+`idle_closed` 是空闲回收数，`rejected` 是超过 `--max-conn` 被拒数，`emfile` 是 fd 耗尽时摘掉的新连接数，
+`send_buf` 是当前所有连接的用户态待发字节总和。
+
+`timerfd` 周期为 `--timer-tick`（默认 10 秒），统计精度也受它限制。选它而不是时间轮，是因为
+扫描一万条连接只需几十微秒，而时间轮的槽位维护与级联在连接数不到十万级时没有收益。
+
+**停机排空**：所有连接共享 `--drain-ms` 总预算（默认 200ms），按 5ms 切片轮转（不是"每条 200ms"）。
+10000 条连接同时有积压时，未排完的连接数会写进 stderr，不会假装排空了。`--drain-ms 0` 表示停机时不做排空。
+
+验证：
+
+```sh
+make test-overload    # 一条命令覆盖上面全部机制
+```
 
 ## 协议
 
@@ -227,8 +284,10 @@ logs/server.err.log   错误输出（非法帧、accept 失败、高水位断开
 ```
 
 逐包日志由 `--verbose` 打开，默认关闭。单线程下同步 stdout 会拖慢整个事件循环，
-压测时不要开：实测 `pipeline 500` 的吞吐从 670k req/s 掉到 390k req/s（-42%），
-`seq 300` 从 14.9k 掉到 13.3k，同时日志按包数线性增长。
+压测时不要开：同一轮 `pipeline 200000`（`--high-water 0`，3 次取中位）实测
+595k → 410k req/s（-31%），日志量 37.7 MB（约 189 B/包）。
+旧 README 引用的 670k→390k 是 500 帧、7ms 窗口的读数，按
+[perf/性能测试报告.md](perf/性能测试报告.md) §5.1.1 的口径已作废。
 
 ## 已知问题
 

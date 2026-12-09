@@ -12,6 +12,8 @@
 - **优雅停机**：`SIGINT`/`SIGTERM` 触发有序退出，所有连接共享 `--drain-ms` 排空预算（默认 200ms）、按 5ms 切片轮转，
   未排完的连接数会写进停机日志
 - **过载保护**：发送缓冲高水位断开慢客户端、连接数上限、空闲连接超时回收
+- **全局内存闸**：`--global-send-budget` 给所有连接的待发字节总和设上限（默认关），
+  管住 `max-connections × high-water` 的理论最坏
 - **公平性**：`--read-budget` 限制单次读事件处理的帧数（默认 256），
   一条快速发送的连接不会把事件循环和定时器饿住；accept 同样有 64 条/事件的预算
 - **可观测性**：`--stats-interval` 周期打印连接数/接受/关闭/丢弃/EMFILE/待发字节
@@ -47,7 +49,8 @@
 │   ├── test_client.py      Python 客户端（seq / pipeline / concurrent / edge，逐字段校验）
 │   ├── run_tests.sh        端到端：随机空闲端口、进程存活/退出码断言
 │   ├── run_overload.sh     过载与停机路径：idle/max-conn/high-water/EMFILE/排空/fd 对账
-│   └── overload_probe.py   上面这些场景的客户端探针
+│   ├── overload_probe.py   上面这些场景的客户端探针
+│   └── check_coverage.sh   行覆盖率门槛（gcov，CI 用）
 ├── perf/                 性能基线与 uftrace 产物
 ├── logs/                 运行日志（不入库）
 └── build/                构建产物（不入库）
@@ -65,6 +68,7 @@ make asan       # ASan+UBSan 版本 -> build-asan/
 make test       # 端到端（随机空闲端口）
 make test-overload # 过载 / 背压 / 停机 / 日志转义 / fd 对账
 make test-asan  # ASan+UBSan+LSan 下跑单测与端到端（sanitizer 闸门只在这里生效）
+make coverage   # -O0 --coverage 跑单测+e2e+过载，实现层行覆盖率低于 70% 直接失败
 make check      # test + test-overload + test-asan
 make clean      # 清理构建产物
 make help       # 显示可调参数当前值
@@ -90,6 +94,7 @@ make run ARGS="-p 2222"
 | `-p, --port <n>` | 监听端口 1..65535 | 2222 |
 | `-b, --backlog <n>` | listen 队列长度 1..65535 | 128 |
 | `--high-water <n>` | 单连接发送缓冲高水位（字节），0 = 关闭 | 1048576 |
+| `--global-send-budget <n>` | 所有连接待发字节总和上限（字节），0 = 关闭 | 0 |
 | `--max-conn <n>` | 并发连接上限，0 = 不限制；非 0 时按 `RLIMIT_NOFILE` 收敛 | 10000 |
 | `--idle-timeout <n>` | 空闲连接超时（秒），0 = 关闭 | 300 |
 | `--timer-tick <n>` | 空闲扫描 / 统计周期（秒），必须 ≥ 1 | 10 |
@@ -123,12 +128,15 @@ make check         # 上面三项全跑
 `make unit` 覆盖 `Buffer` 的游标推进、搬移、扩容、长循环，以及 `FrameCodec` 的字节序、半包、非法 protocol/type/length、粘性失败、多帧连续解析，共 2000+ 断言。`MAX_BODY_LEN=65535` 时 `uint16_t` 表达不了 `MAX+1`，超限用例会显式 SKIP 而不是退化成 `length==0`（`make unit-matrix` 会跑 64/1024/65535 三档）。
 
 `make test` 有三条硬约束，防止"假绿"：
-
 - 没指定 `-p` 时随机挑空闲端口；端口被占直接失败，不会在别人的服务端上跑；
 - 每轮等待都先 `kill -0` 自己启动的进程，进程死了立刻失败并打印它的 stderr；
 - 结束断言服务端收到 SIGTERM 后 `exit 0`；整轮用 `timeout` 包住，挂死算失败而不是永久等待。
 
 sanitizer 检查只在 `make test-asan` 生效：普通 build 的日志里永远不会出现 sanitizer 字符串，在普通 build 上 grep 是假闸门。
+
+`make coverage` 用 `-O0 --coverage` 单独构建到 `build-cov/`，跑单测、端到端与过载后由
+`test/check_coverage.sh` 统计 `src/*.cpp` 的行覆盖率；低于 70% 直接失败，CI 里单独一个 job 跑它。
+最近一次记录见 [test/coverage-20261209.txt](test/coverage-20261209.txt)。
 
 `make test-overload` 把原先只存在于 `test.log` 的手工探针脚本化：idle 回收、`--max-conn`、高水位断开、
 `--high-water 0` 下的 EPOLLOUT 续传（4MB 积压一帧不丢）、`--verbose` 日志转义、
@@ -217,6 +225,7 @@ void operator()(Connection& conn, const FrameCodec::ParsedMessage& msg) const {
 | 机制 | 参数 | 默认 | 触发后行为 |
 |---|---|---|---|
 | 发送缓冲高水位 | `--high-water` | 1 MiB | 对端只发不收导致积压超限时，判为慢客户端并断开 |
+| 全局发送缓冲 | `--global-send-budget` | 0（关闭） | 所有连接待发字节总和超过上限时，断开当次写入的连接 |
 | 连接数上限 | `--max-conn` | 10000 | 超限时直接 `close` 新连接，不进入连接表 |
 | fd 上限 | `RLIMIT_NOFILE` | 系统 | 启动时把 `--max-conn` 收敛到 fd 能支撑的范围并告警；运行期 `EMFILE` 时摘空 accept 队列、丢弃新连接 |
 | 空闲连接超时 | `--idle-timeout` | 300 秒 | 由 `timerfd` 周期扫描，超时连接直接关闭 |
@@ -227,8 +236,9 @@ void operator()(Connection& conn, const FrameCodec::ParsedMessage& msg) const {
 **内存量级**：单连接最坏 = 用户态 `2 × high-water`（`Buffer` 几何扩容）+ 内核发送队列。
 实测 `--high-water 1032`、对端 `SO_RCVBUF=1024` 时，用户态阈值触发前内核先吸收了
 2390 × 1008 B ≈ 2.39 MB。默认配置 `10000 × (2 MiB + ~4 MiB) ≈ 58 GiB` 是理论最坏、
-不是常驻；启动时会打印这条提示。压内存就调 `--max-conn` / `--high-water`，当前没有跨连接的
-全局发送缓冲预算。
+不是常驻；启动时会打印这条提示。压内存就调 `--max-conn` / `--high-water`，
+或直接设 `--global-send-budget` 给所有连接的待发总和封顶（默认关，超限时断开当次写入的连接）。
+全局预算是最后一道闸：它先被占满说明慢连接已经很多，先把 `--high-water` 调低更平滑。
 
 **公平性**：`--read-budget`（默认 256 帧）限制单次读事件的处理量，用完把续读排到本批事件之后，
 其它连接与定时器先得到服务；accept 也有 64 条/事件的预算，连接风暴不会把已有连接饿住。

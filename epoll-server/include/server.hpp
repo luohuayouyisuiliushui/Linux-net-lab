@@ -41,6 +41,9 @@ private:
     void note_accept_dropped(const char* why, std::size_t count = 1);
 
     ServerConfig cfg_;                  // 必须最先声明：后续成员的初始化会读它
+    // 全局发送缓冲计数：必须声明在 main_loop_ 之前。retired_ 里的 Connection
+    // 要到 EventLoop 析构时才释放，那时析构函数还要从这里扣掉剩余字节。
+    std::size_t send_buf_total_ = 0;
     EventLoop main_loop_;
     UniqueFd listen_fd_;
     UniqueFd timer_fd_;                 // 周期定时器，用于扫描空闲连接与打印统计

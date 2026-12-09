@@ -82,6 +82,10 @@ struct ServerConfig {
     std::uint16_t port            = kDefaultPort;
     std::size_t   backlog         = kDefaultBacklog;
     std::size_t   send_high_water = kDefaultSendHighWater;   // 0 = 关闭背压保护
+    // 所有连接用户态待发字节总和的上限（字节），0 = 关闭。
+    // 单连接高水位管不住「很多条连接同时慢」的合计内存：max_connections × high_water
+    // 的理论最坏可能超过物理内存；这个值给合计一个天花板。
+    std::size_t   global_send_budget = 0;
     // 0 = 不限制；非 0 时启动会按 RLIMIT_NOFILE - kFdReserve 收敛，超了自动下调并告警
     std::size_t   max_connections = kDefaultMaxConnections;
     int           idle_timeout    = kDefaultIdleTimeoutSec;  // 秒，0 = 关闭空闲回收

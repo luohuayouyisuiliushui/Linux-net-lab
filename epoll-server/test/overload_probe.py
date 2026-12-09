@@ -7,6 +7,7 @@
 
 用法: python3 test/overload_probe.py <port> <mode> [args...]
       mode = idle | maxconn | highwater | backpressure | verbose | shutdown | fdleak | emfile
+            | acceptburst | globalbudget
 """
 import os
 import signal
@@ -198,6 +199,33 @@ def mode_fdleak(pid, rounds=200):
     check("fdleak/建连即关后 fd 回到基线", base == after, f"{base} -> {after}")
 
 
+def mode_globalbudget(max_frames=8000, body=1000):
+    """全局发送预算：--high-water 0 关闭单连接保护，只留 --global-send-budget。
+    慢客户端不读，用户态总积压到预算附近必须断开，而不是无限涨。
+    客户端 send 超时不算断开：那说明服务端没在预算内收尾，是真失败。"""
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+    s.connect((HOST, PORT))
+    sent = 0
+    send_failed = False
+    timed_out = False
+    try:
+        for i in range(1, max_frames + 1):
+            s.sendall(frame(i, b"D" * body))
+            sent += 1
+    except socket.timeout:
+        timed_out = True
+        print(f"  发送端在第 {sent} 帧超时（服务端未在预算内断开）")
+    except OSError as e:
+        send_failed = True
+        print(f"  发送端在第 {sent} 帧中断: {e}")
+    time.sleep(0.3)
+    closed = (send_failed and not timed_out) or is_closed(s, timeout=2.0)
+    check("globalbudget/总预算超限后断开", closed, f"已发 {sent} 帧")
+    check("globalbudget/断开发生在预算生效后而非 0 帧", 100 < sent < max_frames, f"sent={sent}")
+    s.close()
+
+
 def mode_acceptburst(pid, n=200):
     """连接风暴：accept 预算（64 条/事件）不能丢连接。"""
     base = len(os.listdir(f"/proc/{pid}/fd"))
@@ -266,6 +294,8 @@ def main():
         mode_fdleak(int(args[0]), *(int(x) for x in args[1:]))
     elif mode == "acceptburst":
         mode_acceptburst(int(args[0]), *(int(x) for x in args[1:]))
+    elif mode == "globalbudget":
+        mode_globalbudget(*(int(x) for x in args))
     elif mode == "emfile":
         mode_emfile(*(int(x) for x in args))
     else:

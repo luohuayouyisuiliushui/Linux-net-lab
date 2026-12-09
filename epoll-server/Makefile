@@ -26,10 +26,12 @@ LDLIBS   += -pthread
 DEPFLAGS := -MMD -MP
 
 BUILD_DIR := build
+BUILD_DIR_COV := build-cov
 SRC_DIR   := src
 INC_DIR   := include
 TEST_DIR  := test
 LOG_DIR   := logs
+COVERAGE_MIN ?= 70
 
 # ---- 编译期常量（只有这三个；其余全部是运行期参数）----
 NET_MAX_BODY_LEN  ?= 1024
@@ -60,7 +62,7 @@ CLIENT_BIN := $(BUILD_DIR)/test_client
 
 HEADERS := $(wildcard $(INC_DIR)/*.hpp)
 
-.PHONY: all server client unit unit-matrix asan config run test test-asan test-overload check clean help
+.PHONY: all server client unit unit-matrix asan config run test test-asan test-overload coverage check clean help
 
 # 测试总超时：服务端挂住时不让 CI/本地 make 永久等待
 TEST_TIMEOUT ?= 300
@@ -126,6 +128,19 @@ test-overload: all
 		sh $(TEST_DIR)/run_overload.sh $(BUILD_DIR); \
 	fi
 
+# 覆盖率：-O0 + --coverage 构建，跑单测 + 端到端 + 过载路径，
+# 再用 gcov 统计实现层行覆盖率；低于 COVERAGE_MIN（默认 70%）直接失败。
+# 单独目录 build-cov，避免与普通/ASan 构建的 .o 混用。
+coverage:
+	rm -rf $(BUILD_DIR_COV) ./*.gcov
+	$(MAKE) BUILD_DIR=$(BUILD_DIR_COV) \
+		CXXFLAGS="-std=c++17 -Wall -Wextra -g -O0 --coverage" \
+		LDFLAGS="--coverage" all
+	./$(BUILD_DIR_COV)/test_client unit
+	sh $(TEST_DIR)/run_tests.sh $(BUILD_DIR_COV)
+	sh $(TEST_DIR)/run_overload.sh $(BUILD_DIR_COV)
+	sh $(TEST_DIR)/check_coverage.sh $(BUILD_DIR_COV) $(COVERAGE_MIN)
+
 check: test test-overload test-asan
 
 # 编译期常量矩阵：MAX_BODY_LEN=65535 时 uint16_t 表达不了 "MAX+1"，
@@ -154,6 +169,7 @@ help:
 	@echo "make test             端到端测试（随机空闲端口，含进程存活/退出码断言）"
 	@echo "make test-overload    过载与停机路径（idle/max-conn/high-water/EMFILE/排空）"
 	@echo "make test-asan        ASan+UBSan+LSan 下跑单元与端到端"
+	@echo "make coverage         行覆盖率（-O0 --coverage，门槛 $(COVERAGE_MIN)%）"
 	@echo "make check            test + test-overload + test-asan"
 	@echo "make clean            清理构建产物（build/build-asan/build-prof/...）"
 	@echo ""

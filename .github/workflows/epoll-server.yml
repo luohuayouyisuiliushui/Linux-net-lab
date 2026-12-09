@@ -40,3 +40,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: 编译期上限 64 / 1024 / 65535
         run: make unit-matrix
+
+  coverage:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: epoll-server
+    steps:
+      - uses: actions/checkout@v4
+      - name: 行覆盖率门槛 70%
+        run: make coverage

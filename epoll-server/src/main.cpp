@@ -66,6 +66,7 @@ static const OptSpec kOpts[] = {
     {"port",         'p', Arg::Num,  "port",            "监听端口",                    1,       65535,    &ServerConfig::port,           nullptr},
     {"backlog",      'b', Arg::Num,  "backlog",         "listen 队列长度",              1,       65535,    &ServerConfig::backlog,        nullptr},
     {"high-water",   0,   Arg::Num,  "send_high_water", "单连接发送缓冲高水位（字节，0=关闭）", 0,       1UL << 30, &ServerConfig::send_high_water, nullptr},
+    {"global-send-budget", 0, Arg::Num, "global_send_budget", "所有连接待发字节总和上限（字节，0=关闭）", 0, 1UL << 30, &ServerConfig::global_send_budget, nullptr},
     {"max-conn",     0,   Arg::Num,  "max_connections", "并发连接上限（0=不限制；非 0 时按 RLIMIT_NOFILE 收敛）", 0, 1000000,  &ServerConfig::max_connections, nullptr},
     {"idle-timeout", 0,   Arg::Num,  "idle_timeout",    "空闲连接超时（秒，0=关闭）",     0,       86400,    &ServerConfig::idle_timeout,   nullptr},
     {"timer-tick",   0,   Arg::Num,  "timer_tick",      "空闲扫描/统计周期（秒，超时与统计最多滞后一个周期）", 1,  3600,     &ServerConfig::timer_tick,     nullptr},
@@ -326,6 +327,11 @@ int main(int argc, char* argv[]) {
              << cfg.send_high_water << "\n";
         return 2;
     }
+    if(cfg.global_send_budget > 0 && cfg.global_send_budget < one_frame) {
+        cerr << "错误: --global-send-budget 必须为 0（关闭）或至少 " << one_frame
+             << "（一帧大小），收到 " << cfg.global_send_budget << "\n";
+        return 2;
+    }
 
     // 理论最坏待发内存：用户态 2×高水位（几何扩容）+ 内核发送队列估算。
     // 默认 10000 × (2 MiB + 4 MiB) ≈ 58 GiB，超过物理内存时只能靠空闲回收/高水位兜底。
@@ -357,6 +363,7 @@ int main(int argc, char* argv[]) {
              << "，backlog=" << cfg.backlog
              << "，max_conn=" << cfg.max_connections
              << "，high_water=" << cfg.send_high_water
+             << "，global_send_budget=" << cfg.global_send_budget
              << "，idle_timeout=" << cfg.idle_timeout << "s"
              << "，tick=" << cfg.timer_tick << "s"
              << "，drain=" << cfg.drain_ms << "ms"

@@ -234,6 +234,19 @@ else
     mark_fail
 fi
 
+# 12. 全局发送预算：--high-water 0 关闭单连接保护，只留 512 KiB 合计上限。
+#     慢客户端不读时，所有连接的用户态待发字节总和必须停在预算附近，不能无限涨。
+case_begin "globalbudget: --global-send-budget 524288 --high-water 0"
+PORT=$(free_port)
+if start_server globalbudget "$PORT" --global-send-budget 524288 --high-water 0; then
+    python3 "$PROBE" "$PORT" globalbudget 8000 1000 || mark_fail
+    grep -q "全局发送缓冲超限" "$SRV_ERR" || { echo "FAIL: 日志缺少全局发送缓冲超限记录" >&2; mark_fail; }
+    stop_server
+    [ "$SRV_EXIT" -eq 0 ] || { echo "FAIL: 服务端退出码 $SRV_EXIT" >&2; mark_fail; }
+else
+    mark_fail
+fi
+
 if [ $FAIL -ne 0 ]; then
     echo "过载路径测试失败，日志见 $LOG_DIR/overload-*.log" >&2
     exit 1

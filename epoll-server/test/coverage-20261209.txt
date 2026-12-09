@@ -1,14 +1,7 @@
-覆盖率（make test + make test-overload，2026-12-09，含 UniqueFd 单测）
-src/channel.cpp                     85.29%     34 lines
-include/channel.hpp                 69.57%     23 lines
-src/connection.cpp                  81.25%    144 lines
-include/framecodec.hpp             100.00%    112 lines
-include/buffer.hpp                  98.11%    106 lines
-include/eventloop.hpp               50.00%      2 lines
-include/connection.hpp             100.00%      5 lines
-include/uniquefd.hpp                69.05%     42 lines
-src/eventloop.cpp                   61.76%     68 lines
-src/main.cpp                        96.41%    223 lines
-include/handlers.hpp               100.00%      3 lines
-src/server.cpp                      70.76%    236 lines
-test/test_client.cpp                94.93%    671 lines
+覆盖率（make coverage：unit + e2e + overload，2026-12-09）
+  src/channel.cpp           85.29%  34 行
+  src/connection.cpp        85.99%  157 行
+  src/eventloop.cpp         67.65%  68 行
+  src/main.cpp              95.20%  229 行
+  src/server.cpp            78.01%  241 行
+实现层行覆盖率合计: 84.50%（共 729 行），门槛 70%

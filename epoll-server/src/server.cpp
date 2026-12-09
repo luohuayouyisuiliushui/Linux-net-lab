@@ -233,8 +233,8 @@ void EpollServer::maybe_print_stats() {
     const auto now = std::chrono::steady_clock::now();
     if(now < next_stats_) return;
 
-    std::size_t send_total = 0;
-    for(const auto& kv : connections_) send_total += kv.second->send_buffer_bytes();
+    // 计数器由每条连接增量维护，这里 O(1) 读取；比遍历连接表更稳（连接数上万时也是常数）
+    const std::size_t send_total = send_buf_total_;
     std::cout << "[Stats] conns=" << connections_.size()
               << " accepted=" << accepted_total_
               << " closed=" << closed_total_
@@ -351,7 +351,8 @@ void EpollServer::handle_new_connection() {
                 }
             },
             [this](int fd) { this->remove_connection(fd); },
-            cfg_.send_high_water, cfg_.read_budget);
+            cfg_.send_high_water, cfg_.read_budget,
+            &send_buf_total_, cfg_.global_send_budget);
         conn->get_channel()->tie(conn);
         connections_[conn_fd] = conn;
         conn->connect_established();

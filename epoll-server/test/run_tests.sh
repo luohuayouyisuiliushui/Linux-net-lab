@@ -133,7 +133,7 @@ expect_exit 0 "$BIN" --version
 expect_exit 0 "$BIN" --port 2401 --dump-config
 expect_exit 0 "$BIN" --bind-addr 127.0.0.1 --dump-config
 expect_exit 0 "$BIN" --verbose --high-water 0 --idle-timeout 0 --dump-config
-expect_exit 0 "$BIN" --tcp-nodelay --stats-interval 1 --read-budget 64 --drain-ms 0 --dump-config
+expect_exit 0 "$BIN" --tcp-nodelay --stats-interval 1 --read-budget 64 --drain-ms 0 --global-send-budget 2000000 --dump-config
 expect_exit 2 "$BIN" --bind-addr 999.1.1.1
 expect_exit 2 "$BIN" --bind-addr localhost
 expect_exit 2 "$BIN" --bind-addr
@@ -176,6 +176,13 @@ if [ "$DRAIN" != "0" ]; then
     fail=1
 else
     echo "  ok: --dump-config drain_ms 随 --drain-ms 变化"
+fi
+GBUDGET=$("$BIN" --global-send-budget 2000000 --dump-config 2>/dev/null | awk -F' = ' '/^global_send_budget/{print $2}')
+if [ "$GBUDGET" != "2000000" ]; then
+    echo "  FAIL: --dump-config global_send_budget=$GBUDGET，期望 2000000" >&2
+    fail=1
+else
+    echo "  ok: --dump-config global_send_budget 随 --global-send-budget 变化"
 fi
 
 echo "--- C++ 客户端 ---"

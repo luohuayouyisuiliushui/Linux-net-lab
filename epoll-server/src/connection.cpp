@@ -11,11 +11,13 @@ namespace net {
 
 Connection::Connection(EventLoop* loop, UniqueFd&& fd, MessageCallback msg_cb,
                        CloseCallback close_cb, std::size_t send_high_water,
-                       std::size_t read_budget)
+                       std::size_t read_budget, std::size_t* global_send_total,
+                       std::size_t global_send_budget)
     : fd_(std::move(fd)), loop_(loop),
       channel_(std::make_unique<Channel>(loop, fd_.get())),
       msg_cb_(std::move(msg_cb)), close_cb_(std::move(close_cb)),
-      send_high_water_(send_high_water), read_budget_(read_budget)
+      send_high_water_(send_high_water), read_budget_(read_budget),
+      global_send_total_(global_send_total), global_send_budget_(global_send_budget)
 {
     channel_->set_read_callback([this]() { this->handle_read(); });
     channel_->set_write_callback([this]() { this->handle_write(); });
@@ -23,6 +25,10 @@ Connection::Connection(EventLoop* loop, UniqueFd&& fd, MessageCallback msg_cb,
 }
 
 Connection::~Connection() {
+    // 连接销毁时 send_buf_ 里剩下的字节还没有经过 flush 扣减，必须在这里回报，
+    // 否则全局计数会随连接关闭不断虚高，最终把所有新连接误杀。
+    if(global_send_total_ && !send_buf_.empty())
+        add_send_bytes(-static_cast<long long>(send_buf_.readable_bytes()));
     // 兜底：对象销毁前若还挂在 epoll 上，必须摘掉，否则 data.ptr 悬空
     if(channel_ && !channel_->is_none_event())
         channel_->disable_all();
@@ -67,6 +73,17 @@ void Connection::send_frame(const FrameCodec::Header& hdr, const std::string& pa
         return;
     }
 
+    // 全局预算：单连接高水位只保护一条连接，合计内存还要有天花板。
+    // 超限时断开当前这条（它是压垮预算的那一条），日志带当前合计便于定位。
+    if(global_send_budget_ > 0 && global_send_total_ &&
+       *global_send_total_ + framelen > global_send_budget_) {
+        std::cerr << "[Connection] 全局发送缓冲超限（当前 " << *global_send_total_
+                  << " + 本帧 " << framelen << " > 上限 " << global_send_budget_
+                  << " 字节），断开 FD=" << fd_.get() << std::endl;
+        handle_close();
+        return;
+    }
+
     // 头与 body 直接进发送缓冲：不拼中间 packet 字符串，少一次分配与一次整包拷贝。
     // 头写进栈数组而不是 serialize_header 返回的 string，热路径每帧零堆分配。
     char hdr_bytes[FrameCodec::HEADER_SIZE];
@@ -74,6 +91,7 @@ void Connection::send_frame(const FrameCodec::Header& hdr, const std::string& pa
     bool was_empty = send_buf_.empty();
     send_buf_.append(hdr_bytes, FrameCodec::HEADER_SIZE);
     send_buf_.append(payload);
+    add_send_bytes(static_cast<long long>(framelen));
     if(was_empty)
         flush_send_buf();
 }
@@ -113,6 +131,8 @@ void Connection::force_close() {
 }
 
 void Connection::flush_send_buf() {
+    // 本次 flush 实际发出多少字节，收尾时从全局计数里扣掉（含提前 return 的路径）
+    const SendBytesScope send_scope{this, send_buf_.readable_bytes()};
     while(!send_buf_.empty()) {
         ssize_t n = ::send(fd_.get(), send_buf_.peek(), send_buf_.readable_bytes(), MSG_NOSIGNAL);
         if(n > 0) {

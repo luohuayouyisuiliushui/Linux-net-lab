@@ -23,12 +23,16 @@ public:
     // 收帧回调：直接给 Connection 自身，业务层不用再按 fd 反查对象
     using MessageCallback = std::function<void(Connection&, const FrameCodec::ParsedMessage&)>;
 
-    // send_high_water：发送缓冲高水位，0 表示关闭背压保护
+    // send_high_water：单连接发送缓冲高水位，0 表示关闭背压保护
     // read_budget：单次读事件最多处理多少帧，0 表示不限（防止单连接占住事件循环）
+    // global_send_total/global_send_budget：所有连接待发字节的合计计数器与上限（0=关闭）。
+    // 计数器由 Server 持有，Connection 只做增量维护，不做跨连接遍历。
     explicit Connection(EventLoop* loop, UniqueFd&& fd, MessageCallback msg_cb,
                         CloseCallback close_cb,
                         std::size_t send_high_water = kDefaultSendHighWater,
-                        std::size_t read_budget = 256);
+                        std::size_t read_budget = 256,
+                        std::size_t* global_send_total = nullptr,
+                        std::size_t global_send_budget = 0);
     ~Connection();
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
@@ -55,6 +59,18 @@ public:
     bool drain_until(std::chrono::steady_clock::time_point deadline);
 
 private:
+    // flush_send_buf 期间把「已发出」的字节从全局计数里扣掉。
+    // RAII 覆盖所有 return 路径（send 错误、EPOLLOUT 注册失败）。
+    struct SendBytesScope {
+        Connection* self;
+        std::size_t before;
+        ~SendBytesScope() {
+            const std::size_t after = self->send_buf_.readable_bytes();
+            if(after < before)
+                self->add_send_bytes(-static_cast<long long>(before - after));
+        }
+    };
+
     void handle_read();
     void handle_write();
     void handle_close();
@@ -79,6 +95,20 @@ private:
     std::size_t send_high_water_ = kDefaultSendHighWater;
     // 单次读事件帧预算，0 = 不限
     std::size_t read_budget_ = 256;
+    // 全局待发字节计数器（Server 持有），nullptr = 不统计
+    std::size_t* global_send_total_ = nullptr;
+    // 全局待发字节上限，0 = 关闭
+    std::size_t global_send_budget_ = 0;
+
+    void add_send_bytes(long long delta) {
+        if(!global_send_total_) return;
+        if(delta >= 0) {
+            *global_send_total_ += static_cast<std::size_t>(delta);
+        } else {
+            const std::size_t dec = static_cast<std::size_t>(-delta);
+            *global_send_total_ = *global_send_total_ >= dec ? *global_send_total_ - dec : 0;
+        }
+    }
 };
 
 } // namespace net

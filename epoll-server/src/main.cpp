@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/resource.h>
+#include <sys/sysinfo.h>
 #include <variant>
 #include <vector>
 
@@ -67,9 +68,13 @@ static const OptSpec kOpts[] = {
     {"high-water",   0,   Arg::Num,  "send_high_water", "单连接发送缓冲高水位（字节，0=关闭）", 0,       1UL << 30, &ServerConfig::send_high_water, nullptr},
     {"max-conn",     0,   Arg::Num,  "max_connections", "并发连接上限（0=不限制；非 0 时按 RLIMIT_NOFILE 收敛）", 0, 1000000,  &ServerConfig::max_connections, nullptr},
     {"idle-timeout", 0,   Arg::Num,  "idle_timeout",    "空闲连接超时（秒，0=关闭）",     0,       86400,    &ServerConfig::idle_timeout,   nullptr},
-    {"timer-tick",   0,   Arg::Num,  "timer_tick",      "空闲扫描周期（秒，超时最多滞后一个周期）", 1,  3600,     &ServerConfig::timer_tick,     nullptr},
+    {"timer-tick",   0,   Arg::Num,  "timer_tick",      "空闲扫描/统计周期（秒，超时与统计最多滞后一个周期）", 1,  3600,     &ServerConfig::timer_tick,     nullptr},
+    {"drain-ms",      0,   Arg::Num,  "drain_ms",        "停机排空总预算（毫秒，0=不排空，直接关闭）", 0, 10000, &ServerConfig::drain_ms, nullptr},
+    {"read-budget",  0,   Arg::Num,  "read_budget",     "单次读事件最多处理帧数（0=不限，防单连接饿死其它连接）", 0, 1000000, &ServerConfig::read_budget, nullptr},
+    {"stats-interval", 0, Arg::Num,  "stats_interval",  "每 N 秒打印一行连接/丢弃/发送缓冲统计（0=关闭）", 0, 86400, &ServerConfig::stats_interval, nullptr},
+    {"tcp-nodelay",  0,   Arg::Flag, "tcp_nodelay",     "对新连接设置 TCP_NODELAY（关闭 Nagle）", 0, 0, &ServerConfig::tcp_nodelay, nullptr},
     {"verbose",      0,   Arg::Flag, "verbose",         "打印逐包日志",                 0,       0,        &ServerConfig::verbose,        nullptr},
-    {"dump-config",  0,   Arg::Mode, nullptr,           "打印当前生效配置后退出（不启动服务）", 0,    0,        FieldRef{},                    act_dump},
+    {"dump-config",  0,   Arg::Mode, nullptr,           "打印启动时会生效的配置（max-conn 已按 RLIMIT 收敛）后退出", 0, 0, FieldRef{}, act_dump},
     {"help",         'h', Arg::Mode, nullptr,           "显示本帮助",                   0,       0,        FieldRef{},                    act_help},
     {"version",      'v', Arg::Mode, nullptr,           "显示版本",                     0,       0,        FieldRef{},                    act_version},
 };
@@ -301,8 +306,12 @@ int main(int argc, char* argv[]) {
         return 2;
     }
 
+    // max-conn 的 RLIMIT 收敛是启动行为的一部分：dump 必须显示启动时真正生效的值。
+    // 旧顺序先 dump 后收敛，现场会看到 1000000 而进程实际只允许 10224。
+    if(!apply_fd_limit(cfg)) return 2;
+
     // dump 要能打印"当前这套参数原样"，包括不合法的组合：它的用途就是排查配置，
-    // 放在交叉校验之后会让 --high-water 100 --dump-config 直接报错退出，什么都看不到。
+    // 放在高水位交叉校验之后会让 --high-water 100 --dump-config 直接报错退出，什么都看不到。
     if(g_dump) {
         dump_config(cfg);
         return 0;
@@ -318,9 +327,26 @@ int main(int argc, char* argv[]) {
         return 2;
     }
 
-    // --max-conn 不能超过 fd 上限，否则连接会被 accept 后静默丢掉（见 PITFALLS 第 24 条）。
-    // 收敛结果直接写回 cfg，后面启动日志与 Server 用的是同一个值。
-    if(!apply_fd_limit(cfg)) return 2;
+    // 理论最坏待发内存：用户态 2×高水位（几何扩容）+ 内核发送队列估算。
+    // 默认 10000 × (2 MiB + 4 MiB) ≈ 58 GiB，超过物理内存时只能靠空闲回收/高水位兜底。
+    // 这不是常驻值，但配置时应该看得见。
+    if(cfg.max_connections > 0 && cfg.send_high_water > 0) {
+        struct sysinfo si{};
+        const unsigned long long per_conn =
+            2ULL * static_cast<unsigned long long>(cfg.send_high_water) + kKernelSendBufEstimate;
+        const unsigned long long worst =
+            per_conn * static_cast<unsigned long long>(cfg.max_connections);
+        if(::sysinfo(&si) == 0) {
+            const unsigned long long total =
+                static_cast<unsigned long long>(si.totalram) * si.mem_unit;
+            cout << "[Main] 提示: 理论最坏待发内存 ≈ " << (worst >> 20) << " MiB（"
+                 << cfg.max_connections << " × (2×high_water + 内核队列估算 "
+                 << (kKernelSendBufEstimate >> 20) << " MiB)），物理内存 "
+                 << (total >> 20) << " MiB";
+            if(worst > total) cout << "；超过物理内存时依赖空闲回收与高水位";
+            cout << "\n";
+        }
+    }
 
     // 对端提前关闭时 write/send 的默认动作是 SIGPIPE 杀进程。
     // 数据面已经用 MSG_NOSIGNAL 兜住，这里再关一次是为了将来新增写路径时不会踩坑。
@@ -332,7 +358,11 @@ int main(int argc, char* argv[]) {
              << "，max_conn=" << cfg.max_connections
              << "，high_water=" << cfg.send_high_water
              << "，idle_timeout=" << cfg.idle_timeout << "s"
-             << "，tick=" << cfg.timer_tick << "s" << endl;
+             << "，tick=" << cfg.timer_tick << "s"
+             << "，drain=" << cfg.drain_ms << "ms"
+             << "，read_budget=" << cfg.read_budget
+             << "，stats=" << cfg.stats_interval << "s"
+             << "，tcp_nodelay=" << (cfg.tcp_nodelay ? "on" : "off") << endl;
         // 业务在这里注入：换 handler 即可换业务，Server 本身不用改
         EpollServer server(cfg, EchoHandler{});
         g_server = &server;

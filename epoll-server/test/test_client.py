@@ -85,21 +85,26 @@ def pct(values, p):
     return s[k]
 
 
-def report(name, total, ok, fail, elapsed, rtts=None, extra=''):
-    print(f'\n[{name}] 计划 {total}  成功 {ok}  失败 {fail}' + (f'  {extra}' if extra else ''))
+def report(name, total, ok, elapsed, rtts=None, extra=''):
+    """失败数由 total-ok 推导，不用独立计数器。
+
+    判定只有一条：ok == total。旧版返回 fail == 0，连接全失败时
+    ok=0、fail=0，会把"一条都没跑成"报成成功。
+    """
+    print(f'\n[{name}] 计划 {total}  成功 {ok}  失败 {total - ok}' + (f'  {extra}' if extra else ''))
     print(f'[{name}] 总耗时 {elapsed:.3f} s')
     if elapsed > 0:
         print(f'[{name}] 吞吐 {ok / elapsed:.0f} req/s')
     if rtts:
         avg = sum(rtts) / len(rtts)
         print(f'[{name}] RTT 平均 {avg:.2f}ms  p95 {pct(rtts, 95):.2f}  p99 {pct(rtts, 99):.2f}')
-    return fail == 0
+    return ok == total
 
 
 # ---------------------------------------------------------------- 模式实现
 
 def run_seq(host, port, count):
-    ok = fail = 0
+    ok = 0
     rtts = []
     start = time.time()
     with socket.create_connection((host, port), timeout=5) as s:
@@ -110,15 +115,14 @@ def run_seq(host, port, count):
             err = check(recv_frame(s), i, payload)
             if err:
                 print(f'  seq={i} 失败: {err}')
-                fail += 1
                 break
             rtts.append((time.time() - t0) * 1000)
             ok += 1
-    return report('seq', count, ok, fail, time.time() - start, rtts)
+    return report('seq', count, ok, time.time() - start, rtts)
 
 
 def run_pipeline(host, port, count):
-    ok = fail = 0
+    ok = 0
     start = time.time()
     with socket.create_connection((host, port), timeout=5) as s:
         payloads = [f'pipeline #{i}' for i in range(1, count + 1)]
@@ -127,29 +131,28 @@ def run_pipeline(host, port, count):
             err = check(recv_frame(s), i, payloads[i - 1])
             if err:
                 print(f'  seq={i} 失败: {err}')
-                fail += 1
                 break
             ok += 1
-    return report('pipeline', count, ok, fail, time.time() - start)
+    return report('pipeline', count, ok, time.time() - start)
 
 
 def run_concurrent(host, port, conns, loops, batch):
-    ok = fail = 0
+    ok = 0
     errors = []
     rtts = []
     lock = threading.Lock()
     start_evt = threading.Event()
 
     def worker(tid):
-        nonlocal ok, fail
+        nonlocal ok
         try:
             s = socket.create_connection((host, port), timeout=5)
         except OSError as e:
             with lock:
-                errors.append(f'连接失败: {e}')
+                errors.append(f'tid={tid} 连接失败: {e}')
             return
         start_evt.wait()
-        local_ok = local_fail = 0
+        local_ok = 0
         try:
             for loop in range(loops):
                 seqs, payloads, blob = [], [], b''
@@ -169,14 +172,12 @@ def run_concurrent(host, port, conns, loops, batch):
                     rtts.append((time.time() - t0) * 1000)
                 local_ok += batch
         except Exception as e:
-            local_fail = 1
             with lock:
                 errors.append(f'tid={tid}: {e}')
         finally:
             s.close()
-        with lock:
-            ok += local_ok
-            fail += local_fail
+            with lock:
+                ok += local_ok
 
     total = conns * loops * batch
     threads = [threading.Thread(target=worker, args=(t,), daemon=True) for t in range(conns)]
@@ -191,7 +192,10 @@ def run_concurrent(host, port, conns, loops, batch):
     if errors:
         for e in errors[:5]:
             print(f'  {e}')
-    return report('concurrent', total, ok, fail, time.time() - t_start, rtts)
+        if len(errors) > 5:
+            print(f'  ... 另有 {len(errors) - 5} 条错误')
+    return report('concurrent', total, ok, time.time() - t_start, rtts,
+                  extra=f'RTT 为每批 {batch} 帧的往返')
 
 
 def run_edge(host, port):

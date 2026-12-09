@@ -49,7 +49,10 @@ void EventLoop::quit() {
 void EventLoop::loop() {
     struct epoll_event events[kEventsMax];
     while(!stopping_.load()) {
-        int n = ::epoll_wait(epoll_fd_.get(), events, static_cast<int>(kEventsMax), -1);
+        // 有待跑任务时用 0 超时先回到 epoll 看一眼其它 fd，避免任务队列把 I/O 饿住；
+        // 没有任务才阻塞等待。任务本身在本批事件派发之后执行。
+        const int timeout = pending_tasks_.empty() ? -1 : 0;
+        int n = ::epoll_wait(epoll_fd_.get(), events, static_cast<int>(kEventsMax), timeout);
         if(n < 0) {
             if(errno == EINTR) continue;
             std::perror("epoll_wait failed");
@@ -61,8 +64,14 @@ void EventLoop::loop() {
             active_channel->handle_events();
         }
 
-        // 本轮事件全部派发完，才允许析构被摘除的连接：
-        // 否则本批 events[] 里指向该连接的 Channel* 会变成悬空指针
+        // 本批事件全部派发完，才允许析构被摘除的连接：
+        // 否则本批 events[] 里指向该连接的 Channel* 会变成悬空指针。
+        // 延后任务在本批派发之后、retired 清理之前跑：任务里关闭的连接同样进 retired_。
+        if(!pending_tasks_.empty()) {
+            auto tasks = std::move(pending_tasks_);
+            pending_tasks_.clear();
+            for(auto& task : tasks) task();
+        }
         if(!retired_.empty()) retired_.clear();
     }
 }

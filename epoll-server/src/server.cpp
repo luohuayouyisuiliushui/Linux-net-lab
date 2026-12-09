@@ -13,6 +13,7 @@
 #include <sys/socket.h>
 #include <sys/timerfd.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <unistd.h>
 #include <vector>
 
@@ -108,8 +109,8 @@ EpollServer::EpollServer(ServerConfig cfg, BusinessHandler handler)
     if(!accept_channel_->registered())
         throw std::runtime_error("listen fd 注册进 epoll 失败: " + std::string(std::strerror(errno)));
 
-    // 周期定时器：只做一件事——把长时间没有读写的连接关掉
-    if(cfg_.idle_timeout > 0) {
+    // 周期定时器：空闲连接扫描 + 运行期统计共用（stats 只按 tick 检查，最坏滞后一个 tick）
+    if(cfg_.idle_timeout > 0 || cfg_.stats_interval > 0) {
         timer_fd_.reset(::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
         if(timer_fd_.get() < 0)
             throw std::runtime_error("timerfd_create failed: " + std::string(std::strerror(errno)));
@@ -125,6 +126,9 @@ EpollServer::EpollServer(ServerConfig cfg, BusinessHandler handler)
         if(!timer_channel_->registered())
             throw std::runtime_error("timerfd 注册进 epoll 失败: " + std::string(std::strerror(errno)));
     }
+    if(cfg_.stats_interval > 0)
+        next_stats_ = std::chrono::steady_clock::now() +
+                      std::chrono::seconds(cfg_.stats_interval);
 }
 
 EpollServer::~EpollServer() {
@@ -135,21 +139,48 @@ void EpollServer::stop() { main_loop_.quit(); }
 
 void EpollServer::run() {
     main_loop_.loop();
-    // 停机前给每条连接最多 200ms 把用户态发送缓冲排空。
+    // 停机排空：全体连接共享 --drain-ms 总预算，按 5ms 切片轮转（见 drain_outgoing）。
     // 不做这一步的话，signal -> quit -> 对象析构 会把 send_buf_ 里的数据直接丢掉
     // （实测压 4000 帧后停机，客户端只收到 43.6%）。
-    drain_outgoing(200);
+    if(cfg_.drain_ms > 0) drain_outgoing(cfg_.drain_ms);
 }
 
 void EpollServer::drain_outgoing(int budget_ms) {
     if(connections_.empty()) return;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(budget_ms);
+    const auto global_deadline = std::chrono::steady_clock::now() +
+                                 std::chrono::milliseconds(budget_ms);
     // 先取快照：drain 过程中连接可能关闭（handle_close 会 erase connections_）
     std::vector<std::shared_ptr<Connection>> snapshot;
     snapshot.reserve(connections_.size());
     for(auto& kv : connections_) snapshot.push_back(kv.second);
+
+    // 轮转切片：总预算固定为 budget_ms，每条连接每轮最多 5ms。
+    // 旧实现把所有连接串行塞进同一个 deadline，注释却写"每条最多 200ms"：
+    // 10000 条连接时每条实际只剩 20us。现在至少保证前若干条能拿到完整切片，
+    // 剩下的在日志里明确报"未发完"，不假装排空了。
+    const auto slice = std::chrono::milliseconds(5);
+    const std::size_t n = snapshot.size();
+    std::size_t start = 0;
+    std::size_t pending = n;
+    while(pending > 0 && std::chrono::steady_clock::now() < global_deadline) {
+        pending = 0;
+        for(std::size_t k = 0; k < n; ++k) {
+            auto& conn = snapshot[(start + k) % n];
+            if(conn->is_closed() || conn->send_buffer_bytes() == 0) continue;
+            auto slice_deadline = std::min(global_deadline,
+                std::chrono::steady_clock::now() + slice);
+            if(!conn->drain_until(slice_deadline)) ++pending;
+            if(std::chrono::steady_clock::now() >= global_deadline) break;
+        }
+        start = (start + 1) % n;
+    }
+
+    std::size_t unfinished = 0;
     for(auto& conn : snapshot)
-        conn->drain_until(deadline);
+        if(!conn->is_closed() && conn->send_buffer_bytes() > 0) ++unfinished;
+    if(unfinished > 0)
+        std::cerr << "[Server] 停机排空超时（总预算 " << budget_ms << "ms），仍有 "
+                  << unfinished << " 条连接的用户态发送缓冲未发完" << std::endl;
 }
 
 // 丢弃新连接时不能每条打一行：刷连接时 cerr 会变成事件循环里的同步 I/O 放大。
@@ -174,6 +205,7 @@ void EpollServer::remove_connection(int fd) {
     // 这条连接的 Channel*，立即析构会让后续派发读到已释放内存。
     main_loop_.retire(std::move(it->second));
     connections_.erase(it);
+    ++closed_total_;
 
     // 懒重建预留 fd：EMFILE 期间腾出的槽位可能到连接释放时才空出来
     if(idle_fd_.get() < 0) {
@@ -192,7 +224,25 @@ void EpollServer::handle_timer() {
         std::perror("timerfd read failed");
         return;
     }
-    close_idle_connections();
+    if(cfg_.idle_timeout > 0) close_idle_connections();
+    maybe_print_stats();
+}
+
+void EpollServer::maybe_print_stats() {
+    if(cfg_.stats_interval <= 0) return;
+    const auto now = std::chrono::steady_clock::now();
+    if(now < next_stats_) return;
+
+    std::size_t send_total = 0;
+    for(const auto& kv : connections_) send_total += kv.second->send_buffer_bytes();
+    std::cout << "[Stats] conns=" << connections_.size()
+              << " accepted=" << accepted_total_
+              << " closed=" << closed_total_
+              << " idle_closed=" << idle_closed_total_
+              << " rejected=" << rejected_total_
+              << " emfile=" << emfile_total_
+              << " send_buf=" << send_total << std::endl;
+    next_stats_ = now + std::chrono::seconds(cfg_.stats_interval);
 }
 
 void EpollServer::close_idle_connections() {
@@ -210,15 +260,24 @@ void EpollServer::close_idle_connections() {
         if(it == connections_.end()) continue;
         std::cout << "[Server] 空闲超时 " << cfg_.idle_timeout << "s，关闭 FD=" << fd << std::endl;
         it->second->force_close();   // 资源保护：不等排空，立即释放连接
+        ++idle_closed_total_;
     }
 }
 
 void EpollServer::handle_new_connection() {
+    // 单次 accept 事件的连接预算：连接风暴时不能无限循环，否则定时器与已有连接被饿住。
+    // 到预算后把"继续 accept"排到本批事件之后，而不是靠 epoll_ctl(MOD) 重新武装——
+    // 该 fd 的事件已在本批 events[] 里时，MOD 不保证再投递（见 PITFALLS 第 25 条）。
+    constexpr std::size_t kAcceptBudget = 64;
+    std::size_t accepted_this_call = 0;
     while(true) {
         // accept4 一次系统调用搞定「非阻塞 + CLOEXEC」：省掉一次 fcntl，
-        // 也避免 fd 泄漏给将来 fork 出来的子进程
-        int conn_fd = ::accept4(listen_fd_.get(), nullptr, nullptr,
-                                SOCK_NONBLOCK | SOCK_CLOEXEC);
+        // 也避免 fd 泄漏给将来 fork 出来的子进程。
+        // 同时取出对端地址：--verbose 时能直接看到来源 IP:port，排障不需要再抓包。
+        struct sockaddr_in peer{};
+        socklen_t peer_len = sizeof(peer);
+        int conn_fd = ::accept4(listen_fd_.get(), reinterpret_cast<struct sockaddr*>(&peer),
+                                &peer_len, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if(conn_fd < 0) {
             if(errno == EINTR) continue;
             if(errno == EAGAIN || errno == EWOULDBLOCK) return;
@@ -242,6 +301,7 @@ void EpollServer::handle_new_connection() {
                     ::close(rejected);   // 每轮用完即还，腾出的槽位供下一次 accept
                     ++drained;
                 }
+                emfile_total_ += drained;
                 idle_fd_.reset(::open("/dev/null", O_RDONLY | O_CLOEXEC));
                 if(idle_fd_.get() < 0)
                     std::cerr << "[Server] 警告: 预留 fd 重建失败（" << std::strerror(errno)
@@ -252,12 +312,21 @@ void EpollServer::handle_new_connection() {
             std::perror("accept");
             return;
         }
+        ++accepted_total_;
 
         // 连接数上限：超过直接关掉，不进入连接表
         if(cfg_.max_connections > 0 && connections_.size() >= cfg_.max_connections) {
+            ++rejected_total_;
             note_accept_dropped("连接数已达上限");
             ::close(conn_fd);
             continue;
+        }
+
+        // 逐连接关闭 Nagle：请求-响应型负载跨机时避免小包等 ACK。
+        // 失败不致命（个别内核/协议栈不支持），静默继续。
+        if(cfg_.tcp_nodelay) {
+            int one = 1;
+            (void)::setsockopt(conn_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
         }
 
         // 业务回调：把 Connection 自己交给 handler，具体处理由注入的 handler 决定
@@ -282,10 +351,24 @@ void EpollServer::handle_new_connection() {
                 }
             },
             [this](int fd) { this->remove_connection(fd); },
-            cfg_.send_high_water);
+            cfg_.send_high_water, cfg_.read_budget);
         conn->get_channel()->tie(conn);
         connections_[conn_fd] = conn;
         conn->connect_established();
+
+        // 注册失败时 connect_established() 已经关掉连接，别再把"新连接"写进日志。
+        if(cfg_.verbose && !conn->is_closed()) {
+            char peer_ip[INET_ADDRSTRLEN] = "?";
+            ::inet_ntop(AF_INET, &peer.sin_addr, peer_ip, sizeof(peer_ip));
+            std::cout << "[Server] 新连接 FD=" << conn_fd << " 来自 " << peer_ip << ":"
+                      << ntohs(peer.sin_port) << std::endl;
+        }
+
+        ++accepted_this_call;
+        if(accepted_this_call >= kAcceptBudget) {
+            main_loop_.queue_after_batch([this]() { this->handle_new_connection(); });
+            return;
+        }
     }
 }
 

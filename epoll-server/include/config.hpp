@@ -66,8 +66,12 @@ inline constexpr int           kDefaultTimerTickSec    = 10;
 // + timerfd + 预留 fd，再留几个给瞬时 accept。--max-conn 与 RLIMIT_NOFILE 比较时扣掉它。
 inline constexpr std::size_t   kFdReserve              = 16;
 
-// 内存量级：最坏待发内存 ≈ max_connections × send_high_water（默认 10000 × 1 MiB ≈ 10 GiB，
-// 不是常驻，只在全员慢客户端时逼近）。压内存就调这两个值，不加跨连接的全局预算逻辑。
+// 内存量级：用户态最坏 ≈ max_connections × 2 × send_high_water（Buffer 几何扩容），
+// 另有每条连接的内核发送队列。实测（--high-water 1032、对端 SO_RCVBUF=1024）：
+// 用户态高水位触发前，内核先吸收了 2390 × 1008 B ≈ 2.4 MB。
+// 默认 10000 × (2 MiB + 4 MiB) ≈ 58 GiB 理论最坏，不是常驻；启动时会打印这条提示。
+// 压内存就调 max_connections / send_high_water，不加跨连接的全局预算逻辑。
+inline constexpr std::size_t kKernelSendBufEstimate = 4 * 1024 * 1024;   // 每连接内核发送队列上界估算
 
 // ============================================================================
 // 运行期配置：进程启动时由命令行填好，之后只读。
@@ -82,7 +86,15 @@ struct ServerConfig {
     std::size_t   max_connections = kDefaultMaxConnections;
     int           idle_timeout    = kDefaultIdleTimeoutSec;  // 秒，0 = 关闭空闲回收
     int           timer_tick      = kDefaultTimerTickSec;    // 秒，必须 > 0
+    // 停机时全体连接共享的排空总预算（毫秒）：0 = 不排空，立即关闭所有连接
+    int           drain_ms        = 200;
     bool          verbose         = false;                   // 逐包日志
+    // 单次读事件最多处理多少帧，0 = 不限。限制单连接占住事件循环的时长（默认 256 帧）。
+    std::size_t   read_budget     = 256;
+    // 每 N 秒打印一行连接/丢弃/发送缓冲统计，0 = 关闭
+    int           stats_interval  = 0;
+    // 对每条新连接设置 TCP_NODELAY（关闭 Nagle）。默认关，跨机延迟测试时打开。
+    bool          tcp_nodelay     = false;
 };
 
 } // namespace net

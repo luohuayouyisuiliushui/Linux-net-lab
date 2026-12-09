@@ -7,6 +7,7 @@
 #include "config.hpp"
 #include "buffer.hpp"
 #include "framecodec.hpp"
+#include "uniquefd.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -15,10 +16,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <iostream>
 #include <mutex>
+#include <poll.h>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -103,7 +107,7 @@ static Response recv_one(int fd) {
 }
 
 static int connect_to(const string& host, uint16_t port) {
-    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     if(fd < 0) { perror("socket"); return -1; }
     struct sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -113,16 +117,46 @@ static int connect_to(const string& host, uint16_t port) {
         ::close(fd);
         return -1;
     }
-    if(::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
+
+    // 非阻塞 connect + 5s 上限：跨机网络不通时不能按系统默认 SYN 重试挂一两分钟。
+    int r = ::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
+    if(r < 0 && errno != EINPROGRESS) {
         perror("connect");
         ::close(fd);
         return -1;
     }
-    // 所有 recv 统一 5s 上限：服务端挂住时测试要报 FAIL，不能永久阻塞
+    if(r < 0) {
+        struct pollfd pfd{fd, POLLOUT, 0};
+        int pr;
+        do { pr = ::poll(&pfd, 1, 5000); } while(pr < 0 && errno == EINTR);
+        if(pr == 0) {
+            cerr << "connect 超时（5s）: " << host << ":" << port << "\n";
+            ::close(fd);
+            return -1;
+        }
+        if(pr < 0) {
+            perror("poll");
+            ::close(fd);
+            return -1;
+        }
+        int err = 0;
+        socklen_t len = sizeof(err);
+        if(::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0 || err != 0) {
+            cerr << "connect 失败: " << host << ":" << port << " "
+                 << std::strerror(err ? err : errno) << "\n";
+            ::close(fd);
+            return -1;
+        }
+    }
+
+    // 恢复阻塞模式，并给收发都加 5s 上限：服务端卡住时测试要报 FAIL，不能永久阻塞
+    int flags = ::fcntl(fd, F_GETFL, 0);
+    if(flags >= 0) ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
     struct timeval tv{};
     tv.tv_sec = 5;
     tv.tv_usec = 0;
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     return fd;
 }
 
@@ -147,7 +181,7 @@ static bool wait_closed(int fd, int timeout_ms = 3000) {
 }
 
 static void report(const string& name, size_t planned, size_t ok, double sec,
-                   const vector<double>& rtts) {
+                   const vector<double>& rtts, const string& extra = "") {
     cout << "\n========== " << name << " ==========\n";
     cout << "[" << name << "] 计划 " << planned << "  成功 " << ok
               << "  失败 " << (planned - ok) << "\n";
@@ -164,6 +198,7 @@ static void report(const string& name, size_t planned, size_t ok, double sec,
         cout << "[" << name << "] RTT 平均 " << sum / s.size() << "ms  p95 "
                   << pct(0.95) << "ms  p99 " << pct(0.99) << "ms\n";
     }
+    if(!extra.empty()) cout << "[" << name << "] 口径 " << extra << "\n";
     cout << "==============================\n";
 }
 
@@ -410,6 +445,13 @@ static void test_codec_zero_length() {
 
 static void test_codec_oversize() {
     case_begin("codec: length 超过上限判定坏帧");
+    // uint16_t 表达不了 65536：MAX=65535 时 "MAX+1" 会回绕成 0，
+    // 用例就退化成 "length==0"，看起来绿但测的不是超限。显式跳过，别给假绿。
+    if(FrameCodec::MAX_BODY_LEN >= 65535) {
+        printf("  SKIP: MAX_BODY_LEN=%zu，uint16_t 无法表达更大的 length\n",
+               static_cast<size_t>(FrameCodec::MAX_BODY_LEN));
+        return;
+    }
     FrameCodec codec;
     uint16_t over = static_cast<uint16_t>(FrameCodec::MAX_BODY_LEN + 1);
     string frame = make_frame(1, 1, over, 1, "");
@@ -484,6 +526,47 @@ static void test_codec_straddle_feed() {
     CHECK(!codec.failed());
 }
 
+// ---------------------------------------------------------------- UniqueFd
+
+static void test_uniquefd_move_and_reset() {
+    case_begin("uniquefd: 接管/自 reset/移动/析构关闭");
+    UniqueFd empty;
+    CHECK_EQ(empty.get(), -1);
+
+    int p[2];
+    CHECK_EQ(::pipe(p), 0);
+    {
+        UniqueFd owner(p[0]);
+        CHECK_EQ(owner.get(), p[0]);
+        owner.reset(p[0]);                       // 同一个 fd：必须什么都不做
+        CHECK(::fcntl(p[0], F_GETFD) >= 0);
+
+        UniqueFd moved(std::move(owner));        // 移动构造：源变 -1
+        CHECK_EQ(owner.get(), -1);
+        CHECK_EQ(moved.get(), p[0]);
+
+        UniqueFd assigned;
+        assigned = std::move(moved);             // 移动赋值
+        CHECK_EQ(moved.get(), -1);
+        CHECK_EQ(assigned.get(), p[0]);
+    }
+    // 离开作用域后 fd 必须已关闭
+    CHECK(::fcntl(p[0], F_GETFD) < 0);
+    CHECK_EQ(errno, EBADF);
+    ::close(p[1]);
+}
+
+static void test_uniquefd_reset_closes_old() {
+    case_begin("uniquefd: reset 新 fd 时关闭旧 fd");
+    int p[2];
+    CHECK_EQ(::pipe(p), 0);
+    UniqueFd f(p[0]);
+    f.reset(p[1]);
+    CHECK_EQ(f.get(), p[1]);
+    CHECK(::fcntl(p[0], F_GETFD) < 0);
+    CHECK_EQ(errno, EBADF);
+}
+
 // 单元测试入口：只测 Buffer 与 FrameCodec 的纯逻辑，不需要服务端。
 // 返回 0 表示全部断言通过。
 static int run_unit() {
@@ -511,6 +594,10 @@ static int run_unit() {
     test_codec_failure_is_sticky();
     test_codec_multiple_frames();
     test_codec_straddle_feed();
+
+    printf("=== UniqueFd ===\n");
+    test_uniquefd_move_and_reset();
+    test_uniquefd_reset_closes_old();
 
     printf("\n断言 %d 个，失败 %d 个\n", g_total, g_failed);
     if(g_failed != 0) {
@@ -583,7 +670,8 @@ static int run_pipeline(const string& host, uint16_t port, size_t total) {
     }
     double sec = chrono::duration<double>(Clock::now() - t0).count();
     ::close(fd);
-    report("pipeline", total, ok, sec, {});
+    report("pipeline", total, ok, sec, {},
+           "吞吐是单连接批量发送+解析的速度，受客户端与网络限制，不是服务端上限");
     return ok == total ? 0 : 1;
 }
 
@@ -648,7 +736,8 @@ static int run_concurrent(const string& host, uint16_t port, size_t conns,
     auto t0 = Clock::now();
     for(auto& t : threads) t.join();
     double sec = chrono::duration<double>(Clock::now() - t0).count();
-    report("concurrent", planned, all_ok, sec, all_rtts);
+    report("concurrent", planned, all_ok, sec, all_rtts,
+           "RTT 是每批 " + to_string(batch) + " 帧的往返，不是单帧延迟；batch=1 才能对比 seq");
     return all_ok == planned ? 0 : 1;
 }
 
@@ -743,22 +832,27 @@ static int run_edge(const string& host, uint16_t port) {
         } else ++fail;
     }
     {
-        int fd = connect_to(host, port);
-        if(fd >= 0) {
-            uint16_t over = static_cast<uint16_t>(FrameCodec::MAX_BODY_LEN + 1);
-            string pkt = pack_frame_raw(2, over);
-            ::send(fd, pkt.data(), pkt.size(), 0);
-            bool ok = wait_closed(fd);
-            cout << "[edge] 非法长度(len>MAX) 断开: " << (ok ? "PASS" : "FAIL") << "\n";
-            if(!ok) ++fail;
-            ::close(fd);
-        } else ++fail;
+        if(FrameCodec::MAX_BODY_LEN >= 65535) {
+            cout << "[edge] 非法长度(len>MAX): SKIP（uint16_t 无法表达更大的 length）\n";
+        } else {
+            int fd = connect_to(host, port);
+            if(fd >= 0) {
+                uint16_t over = static_cast<uint16_t>(FrameCodec::MAX_BODY_LEN + 1);
+                string pkt = pack_frame_raw(2, over);
+                ::send(fd, pkt.data(), pkt.size(), 0);
+                bool ok = wait_closed(fd);
+                cout << "[edge] 非法长度(len>MAX) 断开: " << (ok ? "PASS" : "FAIL") << "\n";
+                if(!ok) ++fail;
+                ::close(fd);
+            } else ++fail;
+        }
     }
     // 4.6 半关闭：发完 shutdown(SHUT_WR)，仍能收到回显
     {
         int fd = connect_to(host, port);
         if(fd >= 0) {
-            string payload(900, 'A');
+            // body 不能超过编译期上限（默认 1024；用 -D 调到 64 时 900 会被判非法帧）
+            string payload(std::min<std::size_t>(900, FrameCodec::MAX_BODY_LEN), 'A');
             string pkt = pack_frame(1, payload);
             ::send(fd, pkt.data(), pkt.size(), 0);
             ::shutdown(fd, SHUT_WR);
@@ -772,6 +866,20 @@ static int run_edge(const string& host, uint16_t port) {
             if(!ok) ++fail;
             ::close(fd);
         } else ++fail;
+    }
+    // 4.7 突发建连：连续 connect 后立刻 close，服务端不能漏 fd、不能丢后续连接
+    {
+        int done = 0;
+        for(int i = 0; i < 200; ++i) {
+            int fd = connect_to(host, port);
+            if(fd < 0) break;
+            ::close(fd);
+            ++done;
+        }
+        bool ok = (done == 200);
+        cout << "[edge] 突发建连: " << (ok ? "PASS" : "FAIL")
+                  << " (" << done << "/200 次建连即关)\n";
+        if(!ok) ++fail;
     }
     cout << "EDGE-DONE fail=" << fail << "\n";
     return fail == 0 ? 0 : 1;

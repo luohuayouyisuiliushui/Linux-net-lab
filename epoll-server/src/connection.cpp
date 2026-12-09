@@ -1,4 +1,5 @@
 #include "connection.hpp"
+#include "eventloop.hpp"
 #include <cerrno>
 #include <cstdio>
 #include <iostream>
@@ -9,10 +10,12 @@
 namespace net {
 
 Connection::Connection(EventLoop* loop, UniqueFd&& fd, MessageCallback msg_cb,
-                       CloseCallback close_cb, std::size_t send_high_water)
-    : fd_(std::move(fd)), channel_(std::make_unique<Channel>(loop, fd_.get())),
+                       CloseCallback close_cb, std::size_t send_high_water,
+                       std::size_t read_budget)
+    : fd_(std::move(fd)), loop_(loop),
+      channel_(std::make_unique<Channel>(loop, fd_.get())),
       msg_cb_(std::move(msg_cb)), close_cb_(std::move(close_cb)),
-      send_high_water_(send_high_water)
+      send_high_water_(send_high_water), read_budget_(read_budget)
 {
     channel_->set_read_callback([this]() { this->handle_read(); });
     channel_->set_write_callback([this]() { this->handle_write(); });
@@ -75,7 +78,7 @@ void Connection::send_frame(const FrameCodec::Header& hdr, const std::string& pa
         flush_send_buf();
 }
 
-void Connection::drain_until(std::chrono::steady_clock::time_point deadline) {
+bool Connection::drain_until(std::chrono::steady_clock::time_point deadline) {
     // 停机前把用户态发送缓冲排空：stop() 只是跳出 loop，缓冲里的数据会随对象销毁丢掉。
     // 只等 deadline 这么久，对端停读时不会把退出流程挂住。
     while(!closed_ && !send_buf_.empty()) {
@@ -92,6 +95,7 @@ void Connection::drain_until(std::chrono::steady_clock::time_point deadline) {
     }
     if(!closed_ && send_buf_.empty())
         ::shutdown(fd_.get(), SHUT_WR);   // 干净 FIN，而不是让对端看 RST
+    return closed_ || send_buf_.empty();
 }
 
 long Connection::idle_seconds() const {
@@ -151,6 +155,40 @@ void Connection::flush_send_buf() {
     }
 }
 
+// 解析 recv_buf_ 里的完整帧。
+// 返回 true = 帧预算用尽，续读任务已排到本批事件之后；false = 缓冲区里的帧已解析完
+// （或连接已关闭 / 坏帧已断开）。
+bool Connection::process_frames() {
+    std::size_t frames = 0;
+    while(!closed_) {
+        // Codec 只解析不消费；Connection 负责挪动缓冲区游标
+        auto msg = codec_.parse_frame(recv_buf_.peek(), recv_buf_.readable_bytes());
+        if(!msg) break;
+        if(msg_cb_) msg_cb_(*this, msg.value());
+        recv_buf_.retrieve(FrameCodec::HEADER_SIZE + msg.value().payload.size());
+
+        // 单连接帧预算：一条快速发送的连接不能无限占住事件循环，
+        // 否则定时器与其它连接会被饿住。不能停在"只解析不 recv"的状态等边沿：
+        // 内核缓冲里可能还有数据，停读后 ET 不会再投递事件；也不能靠
+        // epoll_ctl(MOD) 重新武装（实测会丢数据）。所以把续读排到本批事件之后。
+        if(!closed_ && read_budget_ > 0 && ++frames >= read_budget_) {
+            if(loop_) {
+                loop_->queue_after_batch([self = shared_from_this()]() {
+                    if(self->process_frames()) return;        // 又用完预算，已再次排队
+                    if(!self->closed_) self->handle_read();   // 缓冲已空，继续从内核读
+                });
+                return true;
+            }
+            // loop_ 为空只可能出现在裸构造的单元测试里：继续解析，绝不半途停下
+        }
+    }
+    if(codec_.failed()) {
+        std::cerr << "[Connection] 非法帧头，断开连接 FD=" << fd_.get() << std::endl;
+        handle_close();
+    }
+    return false;
+}
+
 void Connection::handle_read() {
     // 与 handle_write 同理：只由 Channel::handle_events 派发，那里已持有 tie_.lock()，
     // 这里再锁一次 shared_from_this 是每次读事件白付一对原子加减。
@@ -184,18 +222,8 @@ void Connection::handle_read() {
 
         touch();   // 有数据到达即视为活跃，重置空闲计时
         recv_buf_.append(buf, static_cast<std::size_t>(n));
-        while(!closed_) {
-            // Codec 只解析不消费；Connection 负责挪动缓冲区游标
-            auto msg = codec_.parse_frame(recv_buf_.peek(), recv_buf_.readable_bytes());
-            if(!msg) break;
-            if(msg_cb_) msg_cb_(*this, msg.value());
-            recv_buf_.retrieve(FrameCodec::HEADER_SIZE + msg.value().payload.size());
-        }
-        if(codec_.failed()) {
-            std::cerr << "[Connection] 非法帧头，断开连接 FD=" << fd_.get() << std::endl;
-            handle_close();
-            return;
-        }
+        if(process_frames()) return;   // 预算用尽，续读已排队
+        if(closed_) return;
     }
 }
 

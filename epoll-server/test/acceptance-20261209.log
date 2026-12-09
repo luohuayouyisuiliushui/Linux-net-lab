@@ -1,0 +1,103 @@
+================================================================
+ epoll-server 验收记录（当前工作区）
+ 日期      2026-12-09 15:49:30
+ 版本      v1-11-gaab7d9e-dirty
+ 环境      6.18.33.2-microsoft-standard-WSL2 / g++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0 / 8 核 / ulimit -n 10240
+ 说明      以下为实际执行输出；覆盖 make unit / unit-matrix / test / test-overload / test-asan
+ 覆盖率    test/coverage-20261209.txt（make test + make test-overload）
+================================================================
+
+--- 1. 构建 ---
+g++ -std=c++17 -Wall -Wextra -O2 -Iinclude  -DNET_MAX_BODY_LEN=1024 -DNET_EVENTS_MAX=64 -DNET_READ_BUF_SIZE=4096 -MMD -MP -c src/main.cpp -o build/main.o
+g++ -std=c++17 -Wall -Wextra -O2 -Iinclude  -DNET_MAX_BODY_LEN=1024 -DNET_EVENTS_MAX=64 -DNET_READ_BUF_SIZE=4096 -MMD -MP -c src/server.cpp -o build/server.o
+g++ -std=c++17 -Wall -Wextra -O2 -Iinclude  -DNET_MAX_BODY_LEN=1024 -DNET_EVENTS_MAX=64 -DNET_READ_BUF_SIZE=4096  test/test_client.cpp -o build/test_client -pthread
+g++ -std=c++17 -Wall -Wextra -O2  build/channel.o build/connection.o build/eventloop.o build/main.o build/server.o -o build/epoll_server -pthread
+warning=0 error=0
+
+--- 2. 单元测试 ---
+
+断言 2087 个，失败 0 个
+UNIT-TEST-OK
+
+--- 3. 编译期上限矩阵 ---
+=== NET_MAX_BODY_LEN=64 ===
+=== Buffer ===
+=== FrameCodec ===
+=== UniqueFd ===
+断言 2087 个，失败 0 个
+UNIT-TEST-OK
+=== NET_MAX_BODY_LEN=1024 ===
+=== Buffer ===
+=== FrameCodec ===
+=== UniqueFd ===
+断言 2087 个，失败 0 个
+UNIT-TEST-OK
+=== NET_MAX_BODY_LEN=65535 ===
+=== Buffer ===
+=== FrameCodec ===
+  SKIP: MAX_BODY_LEN=65535，uint16_t 无法表达更大的 length
+=== UniqueFd ===
+断言 2085 个，失败 0 个
+UNIT-TEST-OK
+
+--- 4. 端到端 ---
+[*] 目标 127.0.0.1:34019  mode=concurrent
+
+[concurrent] 计划 2000  成功 2000  失败 0  RTT 为每批 10 帧的往返
+[concurrent] 总耗时 0.494 s
+[concurrent] 吞吐 4048 req/s
+[concurrent] RTT 平均 46.54ms  p95 60.12  p99 63.38
+跳过 sanitizer 日志检查：build 不是 ASan 构建（用 make test-asan）
+全部用例通过
+
+--- 5. 过载 / 背压 / 停机 ---
+--- idle: --idle-timeout 2 --timer-tick 1 ---
+PASS  [idle/首帧回显]
+PASS  [idle/空闲后被断开]  2.9s
+--- maxconn: --max-conn 2，连 6 条 ---
+PASS  [maxconn/存活条数]  alive=2 期望 2
+PASS  [maxconn/被拒条数]  dropped=4 期望 4
+--- highwater: --high-water 1032，只发不收 ---
+  发送端在第 3371 帧中断: [Errno 104] Connection reset by peer
+PASS  [highwater/慢客户端被断开]  已发 3371 帧
+PASS  [highwater/断开发生在阈值附近而非 0 帧]  sent=3371
+--- backpressure: --high-water 0，积压 4MB 后恢复读 ---
+  已发 4000 帧，先不读，等服务端积压
+PASS  [backpressure/积压后全部送达]  4000/4000
+PASS  [backpressure/逐帧校验]  bad=0
+--- verbose: 日志注入转义 ---
+PASS  [verbose/回显不被改写]
+--- shutdown: 4000 帧积压后 SIGTERM ---
+  已发 4000 帧，先不读，1s 后发 SIGTERM
+PASS  [shutdown/排空后全部送达]  4000/4000
+PASS  [shutdown/逐帧校验]  bad=0
+--- fdleak: 200 次建连即关 ---
+PASS  [fdleak/建连即关后 fd 回到基线]  9 -> 9
+--- emfile: ulimit -n 40 + --max-conn 0，连 60 条 ---
+PASS  [emfile/没有挂住的连接]  hung=0
+PASS  [emfile/既接受了连接也丢弃了连接]  echoed=31 dropped=29
+  echoed=31 dropped=29 hung=0
+--- acceptburst: 200 条并发建连 ---
+PASS  [acceptburst/全部进入连接表]  9 -> 209，期望 +200
+PASS  [acceptburst/关闭后回到基线]  9 -> 9
+--- readbudget: --read-budget 1 --high-water 0，pipeline 20000 ---
+
+========== pipeline ==========
+[pipeline] 计划 20000  成功 20000  失败 0
+[pipeline] 耗时 0.0200905 s  吞吐 995494 req/s
+[pipeline] 口径 吞吐是单连接批量发送+解析的速度，受客户端与网络限制，不是服务端上限
+==============================
+--- stats: --stats-interval 1 --timer-tick 1 ---
+过载路径全部通过
+
+--- 6. ASan + UBSan + LSan ---
+断言 2087 个，失败 0 个
+UNIT-TEST-OK
+=== python3 test/test_client.py 127.0.0.1 46465 concurrent 20 10 10 ===
+[*] 目标 127.0.0.1:46465  mode=concurrent
+
+[concurrent] 计划 2000  成功 2000  失败 0  RTT 为每批 10 帧的往返
+[concurrent] 总耗时 0.476 s
+[concurrent] 吞吐 4204 req/s
+[concurrent] RTT 平均 45.35ms  p95 55.29  p99 57.61
+全部用例通过

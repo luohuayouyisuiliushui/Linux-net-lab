@@ -3,6 +3,7 @@
 #include "config.hpp"
 #include "uniquefd.hpp"
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -12,7 +13,7 @@ namespace net {
 
 // 单线程事件循环：持有 epoll_fd，驱动 loop()。
 // quit() 用 eventfd 唤醒阻塞中的 epoll_wait，可从信号处理回调里调用。
-// 没有任务队列与互斥锁：所有回调都在本线程执行，不存在跨线程投递。
+// 没有跨线程投递与互斥锁：所有回调都在本线程执行。
 class EventLoop {
 public:
     EventLoop();
@@ -30,6 +31,11 @@ public:
     // 用 shared_ptr<void> 做类型擦除，EventLoop 不需要认识 Connection。
     void retire(std::shared_ptr<void> obj) { retired_.push_back(std::move(obj)); }
 
+    // 延后到本轮 epoll 事件全部派发完之后执行一次。
+    // 用于"单连接处理 N 帧后主动让出事件循环"：本批事件里的其它 fd 先被服务，
+    // 再回来继续读同一条连接。任务在本线程执行，不需要锁。
+    void queue_after_batch(std::function<void()> task) { pending_tasks_.push_back(std::move(task)); }
+
 private:
     void handle_wakeup();
 
@@ -37,6 +43,7 @@ private:
     UniqueFd wakeup_fd_;                   // eventfd：唤醒阻塞中的 epoll_wait
     std::unique_ptr<Channel> wakeup_channel_;
     std::vector<std::shared_ptr<void>> retired_;   // 本轮待析构对象，loop 末尾统一清空
+    std::vector<std::function<void()>> pending_tasks_;  // 本批事件后要跑的任务
     std::atomic<bool> stopping_{false};
 };
 

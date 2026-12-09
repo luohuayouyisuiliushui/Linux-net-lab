@@ -36,13 +36,14 @@ private:
     void remove_connection(int fd);
     void close_idle_connections();
     void drain_outgoing(int budget_ms);
+    void maybe_print_stats();
     // 丢弃新连接的统一出口：按秒限速，避免被刷连接时日志把事件循环拖死
     void note_accept_dropped(const char* why, std::size_t count = 1);
 
     ServerConfig cfg_;                  // 必须最先声明：后续成员的初始化会读它
     EventLoop main_loop_;
     UniqueFd listen_fd_;
-    UniqueFd timer_fd_;                 // 周期定时器，用于扫描空闲连接
+    UniqueFd timer_fd_;                 // 周期定时器，用于扫描空闲连接与打印统计
     std::unordered_map<int, std::shared_ptr<Connection>> connections_;
     std::unique_ptr<Channel> accept_channel_;
     std::unique_ptr<Channel> timer_channel_;
@@ -50,6 +51,14 @@ private:
     UniqueFd idle_fd_;                  // EMFILE 时预留的 fd
     std::size_t dropped_since_log_ = 0; // 上次告警后丢弃的新连接数
     std::chrono::steady_clock::time_point last_drop_log_{};
+
+    // 统计计数：只在事件循环线程读写，不需要原子
+    std::size_t accepted_total_   = 0;
+    std::size_t closed_total_     = 0;
+    std::size_t idle_closed_total_ = 0;
+    std::size_t rejected_total_   = 0;  // 超过 --max-conn
+    std::size_t emfile_total_     = 0;  // fd 耗尽被摘掉的新连接
+    std::chrono::steady_clock::time_point next_stats_{};
 };
 
 } // namespace net

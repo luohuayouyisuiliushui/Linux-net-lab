@@ -60,6 +60,7 @@ void EventLoop::loop() {
             active_channel->set_revents(events[i].events);
             active_channel->handle_events();
         }
+
         // 本轮事件全部派发完，才允许析构被摘除的连接：
         // 否则本批 events[] 里指向该连接的 Channel* 会变成悬空指针
         if(!retired_.empty()) retired_.clear();

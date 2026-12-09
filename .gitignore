@@ -49,9 +49,17 @@ vgcore.*
 # epoll-server 构建产物与测试日志 [12-01]
 /epoll-server/build/
 /epoll-server/build-asan/
+/epoll-server/build-prof/
 # 运行日志：目录入库，内容不入库
 /epoll-server/logs/*
 !/epoll-server/logs/.gitkeep
+
+# uftrace 录制产物：体积大且可用 perf/run-uftrace.sh 重新生成，不入库 [12-09]
+/epoll-server/uftrace.data/
+/epoll-server/uftrace.data.old/
+/epoll-server/uftrace.prof/
+# out.txt 是 uftrace report 的平表输出，已被 perf/report.txt 取代 [12-09]
+/out.txt
 
 # 根目录临时网络实验脚本与输出（支路调试产物，不入库）[11-21]
 /_*.sh

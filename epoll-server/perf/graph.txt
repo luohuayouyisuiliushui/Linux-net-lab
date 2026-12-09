@@ -1,0 +1,83 @@
+# Function Call Graph for 'epoll_server' (session: a2465bb29d0fc04b)
+========== FUNCTION CALL GRAPH ==========
+# TOTAL TIME   FUNCTION
+   14.956  s : (1) epoll_server
+   14.956  s : (1) main
+   78.111 us :  +-(2) std::endl
+             :  | 
+  147.425 us :  +-(1) net::EpollServer::EpollServer
+    9.388 us :  |  +-(1) net::EventLoop::EventLoop
+    3.316 us :  |  | (1) net::Channel::enable_reading
+    2.916 us :  |  | (1) net::EventLoop::update_channel
+             :  |  | 
+    2.876 us :  |  +-(2) net::Channel::enable_reading
+    2.514 us :  |    (2) net::EventLoop::update_channel
+             :  | 
+    0.030 us :  +-(1) std::_Function_base::~_Function_base
+             :  | 
+   14.956  s :  +-(1) net::EpollServer::run
+   14.956  s :  |  +-(1) net::EventLoop::loop
+   14.947  s :  |  |  +-(213) linux:schedule
+             :  |  |  | 
+    7.201 ms :  |  |  +-(215) net::Channel::handle_events
+    7.149 ms :  |  |  | (215) std::_Function_handler::_M_invoke
+  144.891 us :  |  |  |  +-(14) net::EpollServer::handle_timer
+   44.874 us :  |  |  |  | (14) net::EpollServer::close_idle_connections
+             :  |  |  |  | 
+   51.770 us :  |  |  |  +-(2) net::EpollServer::handle_new_connection
+    4.818 us :  |  |  |  |  +-(2) net::Connection::Connection
+             :  |  |  |  |  | 
+    2.444 us :  |  |  |  |  +-(2) std::__detail::_Map_base::operator[]
+             :  |  |  |  |  | 
+    6.904 us :  |  |  |  |  +-(2) net::Connection::connect_established
+    6.562 us :  |  |  |  |    (2) net::Channel::enable_reading
+    5.931 us :  |  |  |  |    (2) net::EventLoop::update_channel
+             :  |  |  |  | 
+    6.932 ms :  |  |  |  +-(199) net::Connection::handle_read
+    5.960 ms :  |  |  |     +-(300) std::_Function_handler::_M_invoke
+    5.928 ms :  |  |  |     | (300) std::_Function_handler::_M_invoke
+    5.895 ms :  |  |  |     | (300) net::Connection::send_frame
+    5.262 ms :  |  |  |     | (300) net::Connection::flush_send_buf
+             :  |  |  |     | 
+    6.503 us :  |  |  |     +-(2) net::Channel::disable_reading
+    5.952 us :  |  |  |     | (2) net::EventLoop::update_channel
+             :  |  |  |     | 
+    0.100 us :  |  |  |     +-(2) net::Connection::flush_send_buf
+             :  |  |  |     | 
+    2.996 us :  |  |  |     +-(2) net::Connection::handle_close
+    0.260 us :  |  |  |     |  +-(2) net::Channel::disable_all
+    0.070 us :  |  |  |     |  | (2) net::EventLoop::update_channel
+             :  |  |  |     |  | 
+    1.974 us :  |  |  |     |  +-(2) std::_Function_handler::_M_invoke
+    1.694 us :  |  |  |     |  | (2) net::EpollServer::remove_connection
+    0.181 us :  |  |  |     |  | (2) std::_Hashtable::find
+             :  |  |  |     |  | 
+    0.070 us :  |  |  |     |  +-(2) std::_Function_handler::_M_manager
+             :  |  |  |     | 
+    1.222 us :  |  |  |     +-(1) std::vector::_M_default_append
+             :  |  |  | 
+  158.246 us :  |  |  +-(2) std::_Sp_counted_base::_M_release_last_use_cold
+  156.732 us :  |  |  |  +-(2) std::_Sp_counted_ptr_inplace::_M_dispose
+  156.182 us :  |  |  |  | (2) net::Connection::~Connection
+    0.310 us :  |  |  |  | (8) std::_Function_handler::_M_manager
+             :  |  |  |  | 
+    0.730 us :  |  |  |  +-(2) std::_Sp_counted_ptr_inplace::_M_destroy
+             :  |  |  | 
+   33.414 us :  |  |  +-(1) on_signal
+    8.907 us :  |  |    (1) net::EpollServer::stop
+    6.212 us :  |  |    (1) net::EventLoop::quit
+             :  |  | 
+    0.060 us :  |  +-(1) net::EpollServer::drain_outgoing
+             :  | 
+   51.881 us :  +-(1) net::EpollServer::~EpollServer
+    2.085 us :  |  +-(1) net::EventLoop::quit
+             :  |  | 
+    0.221 us :  |  +-(3) std::_Function_handler::_M_manager
+             :  |  | 
+    0.220 us :  |  +-(1) std::_Hashtable::~_Hashtable
+             :  |  | 
+    7.655 us :  |  +-(1) net::EventLoop::~EventLoop
+    0.120 us :  |    (1) std::_Function_handler::_M_manager
+             :  | 
+    0.300 us :  +-(1) std::_Vector_base::~_Vector_base
+

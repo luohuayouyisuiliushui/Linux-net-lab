@@ -1,0 +1,177 @@
+================================================================
+ epoll-server 统一基线重跑
+ 日期      2026-12-09 10:29:32
+ 版本      454076e
+ 内核      Linux 6.18.33.2-microsoft-standard-WSL2
+ 编译器    g++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+ CPU       8 核
+ 口径      服务端单线程；客户端同机 loopback；每模式连跑 5 轮，输出原样保留
+ 注意      C++ 与 Python 的 concurrent 参数顺序相反：
+           C++    concurrent <loops> <conns> <batch>
+           Python concurrent <conns> <loops> <batch>
+================================================================
+
+--- 1. 构建（-Wall -Wextra，统计 warning/error）---
+warning 计数 = 0
+error   计数 = 0
+
+--- 2. 单元测试（Buffer / FrameCodec）---
+=== Buffer ===
+[case] buffer: 初始为空
+[case] buffer: append/retrieve 游标推进
+[case] buffer: retrieve 超过可读长度时清空
+[case] buffer: 尾部不足时搬移，数据顺序不能乱
+[case] buffer: 搬移时源/目标重叠（read_index_ < 可读长度）
+[case] buffer: 超出容量时扩容
+[case] buffer: append(string) 重载
+[case] buffer: append 0 字节不改状态
+[case] buffer: 反复读写 1000 轮不错位
+=== FrameCodec ===
+[case] codec: 序列化字节布局与网络序
+[case] codec: write_header 与 serialize_header 逐字节一致
+[case] codec: 合法帧解析
+[case] codec: 半包返回 nullopt 且不算错误
+[case] codec: 非法 protocol 判定坏帧
+[case] codec: 非法 type 判定坏帧
+[case] codec: length==0 判定坏帧
+[case] codec: length 超过上限判定坏帧
+[case] codec: length == MAX 是合法上限（不是 MAX-1）
+[case] codec: 坏帧标记是粘性的
+[case] codec: 连续多帧按序解析（模拟 Connection 用法）
+[case] codec: 逐字节喂入也能解出完整帧
+
+断言 2073 个，失败 0 个
+UNIT-TEST-OK
+
+--- 3. 启动服务端 port=19188 ---
+
+--- 4. seq：单连接一问一答，5000 请求 × 5 轮 ---
+
+### seq 第 1 轮
+
+========== seq ==========
+[seq] 计划 5000  成功 5000  失败 0
+[seq] 耗时 0.41911 s  吞吐 11930 req/s
+[seq] RTT 平均 0.0829881ms  p95 0.125833ms  p99 0.261657ms
+==============================
+
+### seq 第 2 轮
+
+========== seq ==========
+[seq] 计划 5000  成功 5000  失败 0
+[seq] 耗时 0.41092 s  吞吐 12167 req/s
+[seq] RTT 平均 0.0813896ms  p95 0.119091ms  p99 0.211309ms
+==============================
+
+### seq 第 3 轮
+
+========== seq ==========
+[seq] 计划 5000  成功 5000  失败 0
+[seq] 耗时 0.401356 s  吞吐 12457 req/s
+[seq] RTT 平均 0.0794554ms  p95 0.116205ms  p99 0.227601ms
+==============================
+
+### seq 第 4 轮
+
+========== seq ==========
+[seq] 计划 5000  成功 5000  失败 0
+[seq] 耗时 0.40192 s  吞吐 12440 req/s
+[seq] RTT 平均 0.079588ms  p95 0.110905ms  p99 0.203203ms
+==============================
+
+### seq 第 5 轮
+
+========== seq ==========
+[seq] 计划 5000  成功 5000  失败 0
+[seq] 耗时 0.402334 s  吞吐 12427 req/s
+[seq] RTT 平均 0.0796782ms  p95 0.119622ms  p99 0.219135ms
+==============================
+
+--- 5. pipeline：单连接连发后统一收，10000 请求 × 5 轮 ---
+
+### pipeline 第 1 轮
+
+========== pipeline ==========
+[pipeline] 计划 10000  成功 10000  失败 0
+[pipeline] 耗时 0.0120769 s  吞吐 828028 req/s
+==============================
+
+### pipeline 第 2 轮
+
+========== pipeline ==========
+[pipeline] 计划 10000  成功 10000  失败 0
+[pipeline] 耗时 0.0110323 s  吞吐 906430 req/s
+==============================
+
+### pipeline 第 3 轮
+
+========== pipeline ==========
+[pipeline] 计划 10000  成功 10000  失败 0
+[pipeline] 耗时 0.0107493 s  吞吐 930294 req/s
+==============================
+
+### pipeline 第 4 轮
+
+========== pipeline ==========
+[pipeline] 计划 10000  成功 10000  失败 0
+[pipeline] 耗时 0.0500154 s  吞吐 199938 req/s
+==============================
+
+### pipeline 第 5 轮
+
+========== pipeline ==========
+[pipeline] 计划 10000  成功 10000  失败 0
+[pipeline] 耗时 0.011409 s  吞吐 876499 req/s
+==============================
+
+--- 6. concurrent：50 连接 × 100 loops × 4 batch = 20000 请求 × 5 轮 ---
+
+### concurrent 第 1 轮
+
+========== concurrent ==========
+[concurrent] 计划 200  成功 200  失败 0
+[concurrent] 耗时 0.00155041 s  吞吐 128998 req/s
+[concurrent] RTT 平均 0.357795ms  p95 0.7334ms  p99 0.787588ms
+==============================
+
+### concurrent 第 2 轮
+
+========== concurrent ==========
+[concurrent] 计划 200  成功 200  失败 0
+[concurrent] 耗时 0.0018427 s  吞吐 108536 req/s
+[concurrent] RTT 平均 0.252649ms  p95 0.773387ms  p99 1.11552ms
+==============================
+
+### concurrent 第 3 轮
+
+========== concurrent ==========
+[concurrent] 计划 200  成功 200  失败 0
+[concurrent] 耗时 0.000885825 s  吞吐 225778 req/s
+[concurrent] RTT 平均 0.605294ms  p95 0.860006ms  p99 4.45943ms
+==============================
+
+### concurrent 第 4 轮
+
+========== concurrent ==========
+[concurrent] 计划 200  成功 200  失败 0
+[concurrent] 耗时 0.00186412 s  吞吐 107289 req/s
+[concurrent] RTT 平均 0.622432ms  p95 0.989886ms  p99 1.02405ms
+==============================
+
+### concurrent 第 5 轮
+
+========== concurrent ==========
+[concurrent] 计划 200  成功 200  失败 0
+[concurrent] 耗时 0.00216853 s  吞吐 92228 req/s
+[concurrent] RTT 平均 0.291416ms  p95 0.812423ms  p99 0.861729ms
+==============================
+
+--- 7. 服务端内存峰值（终止前采样）---
+VmHWM:	    4288 kB
+VmRSS:	    4288 kB
+
+--- 8. 服务端日志 sanitizer 检查（期望 0）---
+AddressSanitizer/LeakSanitizer/runtime error 计数 = 0
+高水位告警计数 = 0
+
+DONE 10:29:40

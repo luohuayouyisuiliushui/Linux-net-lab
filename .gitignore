@@ -63,6 +63,7 @@ vgcore.*
 *.gcda
 *.gcno
 *.gcov
+gmon.out
 __pycache__/
 *.pyc
 

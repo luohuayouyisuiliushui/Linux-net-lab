@@ -32,18 +32,31 @@ Linux-net-lab/
 include/    config.hpp uniquefd.hpp buffer.hpp framecodec.hpp
             channel.hpp eventloop.hpp connection.hpp server.hpp
 src/        channel.cpp connection.cpp eventloop.cpp server.cpp main.cpp
-test/       test_client.cpp test_client.py run_tests.sh
+test/       test_client.cpp test_client.py run_tests.sh run_overload.sh
+            overload_probe.py check_coverage.sh
+perf/       性能脚本、5 轮基线读数、uftrace/gprof 报告与跨机结果
 logs/       运行日志（内容不入库）
 ```
 
 ```sh
 cd epoll-server
 make            # 编译服务端与测试客户端
-make unit       # 单元测试（Buffer / FrameCodec，2069 条断言，无需服务端）
+make unit       # 单元测试（Buffer / FrameCodec / UniqueFd，2087 条断言，无需服务端）
+make unit-matrix # 66/1024/65535 三档编译期上限
 make test       # 单元测试 + 端到端全量
-make asan       # ASan+UBSan 版本
+make test-overload # 过载/背压/停机 12 个场景
+make test-asan  # ASan+UBSan+LSan 下跑单测与端到端
+make coverage   # 行覆盖率（-O0 --coverage，门槛 70%）
+make check      # test + test-overload + test-asan
 make run ARGS="-p 2222"
 ```
+
+`make unit` 只测 Buffer / FrameCodec / UniqueFd；`make test` 用 C++ 与 Python 两套客户端
+跑 seq / pipeline / concurrent / edge 四种模式，逐帧校验 protocol/type/seq_id/payload。
+`make test-overload` 覆盖 idle 回收、max-conn、high-water、4MB 积压续传、SIGTERM 排空、
+fd 泄漏、EMFILE、200 条 acceptburst、read-budget 回归、stats 行、global-send-budget。
+CI（`.github/workflows/epoll-server.yml`）在每次 push 跑构建、unit、三档矩阵、e2e、
+overload、ASan 与覆盖率门槛。
 
 详细说明见 [epoll-server/README.md](epoll-server/README.md)。
 
@@ -65,6 +78,6 @@ protocol(1B) | type(1B) | length(2B) | seq_id(4B) | body
 
 ## 文档
 
-- [PITFALLS.md](PITFALLS.md) —— 踩坑手册，22 条，含未修复隐患清单
+- [PITFALLS.md](PITFALLS.md) —— 踩坑手册，25 条，含未修复隐患清单
 - [epoll-server/README.md](epoll-server/README.md) —— 服务器的架构、配置、测试说明
 - `projects/fork-echo/README.md`、`projects/p3-sync-hardening/README.md` —— 阶段练习说明

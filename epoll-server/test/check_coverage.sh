@@ -15,14 +15,17 @@ if [ ! -d "$BUILD" ]; then
     exit 1
 fi
 
-rm -f ./*.gcov
-# gcov 的 stdout 里逐文件给出 "Lines executed:X% of N"，直接喂给 awk；
-# .gcov 明细文件同时留在当前目录，便于人工核对是哪几行没被执行。
-gcov -o "$BUILD" src/*.cpp 2>/dev/null | awk -v min="$MIN" '
+ROOT=$(pwd)
+# gcov 会在当前目录生成几十个 .gcov 明细；放进临时目录，跑完即删，不污染源码树。
+GCOV_DIR=$(mktemp -d) || { echo "mktemp 失败" >&2; exit 1; }
+trap 'rm -rf "$GCOV_DIR"' EXIT INT TERM
+
+( cd "$GCOV_DIR" && gcov -o "$ROOT/$BUILD" "$ROOT"/src/*.cpp ) 2>/dev/null | awk -v min="$MIN" '
 /^File / {
     file = $0
     sub(/^File /, "", file)
     gsub(/'\''/, "", file)
+    sub(/.*\/src\//, "src/", file)
 }
 /Lines executed:/ {
     if (file ~ /src\//) {

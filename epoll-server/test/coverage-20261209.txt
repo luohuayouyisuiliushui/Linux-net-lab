@@ -1,7 +1,16 @@
-覆盖率（make coverage：unit + e2e + overload，2026-12-09）
-  src/channel.cpp           85.29%  34 行
-  src/connection.cpp        85.99%  157 行
-  src/eventloop.cpp         67.65%  68 行
-  src/main.cpp              95.20%  229 行
-  src/server.cpp            78.01%  241 行
-实现层行覆盖率合计: 84.50%（共 729 行），门槛 70%
+覆盖率（make coverage：unit + e2e + overload，2026-12-09，HEAD 35ce220）
+src/channel.cpp                     82.86%     35 lines
+include/channel.hpp                 70.83%     24 lines
+src/connection.cpp                  86.08%    158 lines
+include/framecodec.hpp             100.00%    112 lines
+include/buffer.hpp                  98.11%    106 lines
+include/eventloop.hpp               75.00%      4 lines
+include/connection.hpp             100.00%     16 lines
+include/uniquefd.hpp                69.05%     42 lines
+src/eventloop.cpp                   65.82%     79 lines
+src/main.cpp                        95.18%    228 lines
+include/handlers.hpp               100.00%      3 lines
+src/server.cpp                      78.19%    243 lines
+test/test_client.cpp                94.96%    674 lines
+
+实现层门槛由 test/check_coverage.sh 计算（门槛 70%，当前 83.99% / 743 行）

@@ -115,22 +115,23 @@ static bool apply_fd_limit(ServerConfig& cfg) {
     }
     if(rl.rlim_cur == RLIM_INFINITY) return true;
 
-    const auto hard   = static_cast<unsigned long long>(rl.rlim_cur);
-    const auto usable = hard > kFdReserve ? hard - kFdReserve : 0ULL;
+    // 这里收敛用的是软限制 rlim_cur（进程当前实际可用的 fd 数），不是 rlim_max。
+    const auto soft   = static_cast<unsigned long long>(rl.rlim_cur);
+    const auto usable = soft > kFdReserve ? soft - kFdReserve : 0ULL;
 
     if(cfg.max_connections == 0) {   // 不限制：仍受 fd 约束，至少把真实天花板说清楚
-        cerr << "[Main] 提示: --max-conn 0（不限制）仍受 RLIMIT_NOFILE=" << hard
+        cerr << "[Main] 提示: --max-conn 0（不限制）仍受 RLIMIT_NOFILE=" << soft
              << " 约束，实际并发连接上限约 " << usable << "\n";
         return true;
     }
     if(static_cast<unsigned long long>(cfg.max_connections) <= usable) return true;
     if(usable < 8) {
-        cerr << "[Main] 错误: RLIMIT_NOFILE=" << hard << " 太小（预留 " << kFdReserve
+        cerr << "[Main] 错误: RLIMIT_NOFILE=" << soft << " 太小（预留 " << kFdReserve
              << " 个描述符后不足 8 个），请先 ulimit -n 再启动\n";
         return false;
     }
     cerr << "[Main] 警告: --max-conn " << cfg.max_connections << " 超过 fd 上限，按 RLIMIT_NOFILE="
-         << hard << " 收敛为 " << usable << "（预留 " << kFdReserve
+         << soft << " 收敛为 " << usable << "（预留 " << kFdReserve
          << " 个给 epoll/eventfd/监听/定时器/预留 fd）\n";
     cfg.max_connections = static_cast<std::size_t>(usable);
     return true;

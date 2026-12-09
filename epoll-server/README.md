@@ -257,6 +257,7 @@ void operator()(Connection& conn, const FrameCodec::ParsedMessage& msg) const {
 
 **停机排空**：所有连接共享 `--drain-ms` 总预算（默认 200ms），按 5ms 切片轮转（不是"每条 200ms"）。
 10000 条连接同时有积压时，未排完的连接数会写进 stderr，不会假装排空了。`--drain-ms 0` 表示停机时不做排空。
+排空只覆盖**已经生成的回显**；`--read-budget` 用尽时排队但尚未解析的接收帧不保证处理（见 PITFALLS 附表）。
 
 验证：
 

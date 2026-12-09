@@ -49,7 +49,7 @@ inline constexpr std::size_t kReadBufSize    = NET_READ_BUF_SIZE;
 // 每连接收发缓冲区的初始容量：只影响首次分配，不影响布局
 inline constexpr std::size_t kBufferInitSize = 1024;
 
-inline constexpr const char* kVersion = "1.0.0";
+inline constexpr const char* kVersion = "1.1.0";
 
 // ---- ② 运行期配置的默认值（唯一来源，ServerConfig 从这里取初值）----
 // 监听地址：点分十进制 IPv4。"0.0.0.0" 即 INADDR_ANY（全部网卡），
@@ -70,7 +70,7 @@ inline constexpr std::size_t   kFdReserve              = 16;
 // 另有每条连接的内核发送队列。实测（--high-water 1032、对端 SO_RCVBUF=1024）：
 // 用户态高水位触发前，内核先吸收了 2390 × 1008 B ≈ 2.4 MB。
 // 默认 10000 × (2 MiB + 4 MiB) ≈ 58 GiB 理论最坏，不是常驻；启动时会打印这条提示。
-// 压内存就调 max_connections / send_high_water，不加跨连接的全局预算逻辑。
+// 压内存就调 max_connections / send_high_water；合计内存再用 --global-send-budget 封顶。
 inline constexpr std::size_t kKernelSendBufEstimate = 4 * 1024 * 1024;   // 每连接内核发送队列上界估算
 
 // ============================================================================

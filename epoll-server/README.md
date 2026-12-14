@@ -50,10 +50,15 @@
 │   ├── run_tests.sh        端到端：随机空闲端口、进程存活/退出码断言
 │   ├── run_overload.sh     过载与停机路径：idle/max-conn/high-water/EMFILE/排空/fd 对账
 │   ├── overload_probe.py   上面这些场景的客户端探针
-│   └── check_coverage.sh   行覆盖率门槛（gcov，CI 用）
+│   ├── check_coverage.sh   行覆盖率门槛（gcov，CI 用）
+│   ├── gen_acceptance.sh   一次跑完 unit/matrix/e2e/overload/asan/coverage，生成封板验收记录
+│   ├── acceptance-20261209.log  最近一次封板验收的原始输出
+│   └── coverage-20261209.txt    最近一次覆盖率明细
 ├── perf/                 性能基线与 uftrace 产物
+├── dist/lan-client/      跨机压测客户端分发包（对端只需这一份，不依赖服务端源码）
 ├── logs/                 运行日志（不入库）
-└── build/                构建产物（不入库）
+├── build/                构建产物（不入库）
+└── build-asan/           ASan+UBSan 构建产物（不入库）
 ```
 
 ## 构建
@@ -62,16 +67,17 @@
 
 ```sh
 make            # 编译服务端与测试客户端到 build/
-make unit       # 单元测试（Buffer / FrameCodec，不需要服务端）
+make unit       # 单元测试（Buffer / FrameCodec / UniqueFd，不需要服务端）
 make unit-matrix # 同一套单测在 MAX_BODY_LEN=64/1024/65535 下各跑一遍
 make asan       # ASan+UBSan 版本 -> build-asan/
-make test       # 端到端（随机空闲端口）
+make config     # 打印当前生效配置（编译期常量 + 运行期默认值，max-conn 已按 RLIMIT 收敛）
+make test       # 单元测试 + 端到端（随机空闲端口）
 make test-overload # 过载 / 背压 / 停机 / 日志转义 / fd 对账
 make test-asan  # ASan+UBSan+LSan 下跑单测与端到端（sanitizer 闸门只在这里生效）
 make coverage   # -O0 --coverage 跑单测+e2e+过载，实现层行覆盖率低于 70% 直接失败
 make check      # test + test-overload + test-asan
 make clean      # 清理构建产物
-make help       # 显示可调参数当前值
+make help       # 列出全部 make 目标与三个编译期常量的当前值
 ```
 
 ## 运行
@@ -117,14 +123,15 @@ make run ARGS="-p 2222"
 ## 测试
 
 ```sh
-make test          # 端到端：随机空闲端口 + 进程存活/退出码断言
+make test          # 单元测试 + 端到端：随机空闲端口 + 进程存活/退出码断言
 make unit          # 只跑单元测试（毫秒级，不需要服务端）
 make test-overload # 过载/背压/停机/EMFILE/fd 对账
 make test-asan     # ASan+UBSan+LSan 下跑单测与端到端
 make check         # 上面三项全跑
 ```
 
-`make unit` 覆盖 `Buffer` 的游标推进、搬移、扩容、长循环，以及 `FrameCodec` 的字节序、半包、非法 protocol/type/length、粘性失败、多帧连续解析，共 2000+ 断言。`MAX_BODY_LEN=65535` 时 `uint16_t` 表达不了 `MAX+1`，超限用例会显式 SKIP 而不是退化成 `length==0`（`make unit-matrix` 会跑 64/1024/65535 三档）。
+`make unit` 覆盖 `Buffer` 的游标推进、搬移、扩容、长循环，`FrameCodec` 的字节序、半包、非法 protocol/type/length、粘性失败、多帧连续解析，
+以及 `UniqueFd` 的接管、自身 reset、移动构造/移动赋值与旧 fd 关闭，共 2000+ 断言。`MAX_BODY_LEN=65535` 时 `uint16_t` 表达不了 `MAX+1`，超限用例会显式 SKIP 而不是退化成 `length==0`（`make unit-matrix` 会跑 64/1024/65535 三档）。
 
 `make test` 有三条硬约束，防止"假绿"：
 - 没指定 `-p` 时随机挑空闲端口；端口被占直接失败，不会在别人的服务端上跑；
@@ -151,6 +158,8 @@ sanitizer 检查只在 `make test-asan` 生效：普通 build 的日志里永远
 多机测试仍然需要第二台机器：`perf/setup-lan-test.ps1`（Windows 侧端口转发）+
 `test/lan_test.bat`（对端双击）是当前的手工入口，尚未自动化，且经 portproxy 转发时
 服务端看到的源 IP 全是网关，不能用来测 per-IP 行为。
+对端是 WSL 时直接用 `dist/lan-client/`：自带 `lan-client-20261209.tar.gz`、`setup-wsl.sh` 与 `run.sh`，
+只需要 g++，不依赖服务端源码，跑完把 `lan-result-*.txt` 发回即可（口径见 [dist/lan-client/README.md](dist/lan-client/README.md)）。
 
 单元测试与网络用例在同一个可执行文件里，用模式区分：`test_client unit` 只跑内部断言，
 不需要地址与端口。
@@ -165,6 +174,20 @@ python3 test/test_client.py 127.0.0.1 2222 concurrent 20 10 10
 ```
 
 所有客户端都**逐帧校验**回显的 `protocol`/`type`/`seq_id`/`payload`。
+
+## CI
+
+`.github/workflows/epoll-server.yml` 在 `epoll-server/**` 或该 workflow 自身变更时触发（push 与 pull_request），三个 job：
+
+| job | 内容 |
+|---|---|
+| `test` | 构建（`-Wall -Wextra`）→ `make unit` → `make test` → `make test-overload` → `make test-asan` |
+| `unit-matrix` | `make unit-matrix`（编译期上限 64 / 1024 / 65535） |
+| `coverage` | `make coverage`（实现层行覆盖率门槛 70%） |
+
+封板验收记录由 `test/gen_acceptance.sh` 生成（一次跑完 unit / matrix / e2e / overload / asan / coverage）；
+入库那份对应实现层 `35ce220`（`v1.1-2-g35ce220`，当前封板标签 `v1.2`），实现层行覆盖率 83.99% / 743 行。
+动了 `src/` 或 `include/` 就要重跑它，否则验收记录与 HEAD 对不上。
 
 ## 配置
 
